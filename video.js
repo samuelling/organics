@@ -23,7 +23,7 @@ const DEFAULTS = {
   attOn: false, attC: [0.5, 0.5], attW: 0.15, attDb: 12, featOn: false, featOri: 0, featDb: 12,
   holdDecay: 6, readout: 0, mirror: true,
   // our extension (not ORGaNICs): slow adaptation of sigma and the cross-orientation pool
-  adaptOn: false, adaptSigma: 2, tauSigma: 4, adaptW: 1,
+  adaptOn: false, adaptSigma: 2, tauSigma: 4, adaptW: 1, tauW: 6,
 };
 const STORE = 'organics.video.v1';
 let state = { ...DEFAULTS };
@@ -75,8 +75,9 @@ const SCHEMA = {
   adaptSigma: { label: 'σ plasticity k_s', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
     hint: 'How far each channel’s σ² is pushed up by its own long-run energy (orientation-, scale- and place-specific).' },
   tauSigma: { label: 'σ adaptation time τ_s', min: 0.3, max: 60, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s` },
+  tauW: { label: 'Reweighting time τ_w', min: 0.3, max: 60, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s` },
   adaptW: { label: 'Cross-orientation reweighting k_w', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
-    hint: 'Orientations that are habitually active together at a location come to suppress each other more.' },
+    hint: 'Orientations that are active at the same time and place come to suppress each other more (averaged product, so merely alternating ones don’t).' },
 };
 const NORM_PRESETS = [
   { name: 'Gentle', p: { sigmaDb: -26, depth: 0.5, makeupDb: 3 } },
@@ -481,11 +482,12 @@ const STEPS = [
     views: ['eq'] },
   { t: 'Adaptation', k: 'our extension', ext: true, mode: 'wipe',
     lede: `<p class="extnote"><b>Not part of ORGaNICs.</b> Steps 1–6 are the published circuit, where σ and W are fixed and the only memory of past input is a’s time constant τₐ. So ORGaNICs recalibrates to the current contrast within tens of milliseconds and keeps no aftereffect. This step adds a slow outer loop that <em>we</em> designed on top of it. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger &amp; Landy 2016; Aschner et al. 2018), but the rules and parameters are ours.</p>
-      <p><em>σ plasticity:</em> each pixel × octave × orientation channel raises its own σ² toward its long-run energy (τ_s). Because the readout keeps the original σ, an adapted channel responds less to a later test: the aftereffect is local, scale-specific and orientation-specific. <em>Cross-orientation reweighting:</em> orientations that are active together at a location come to suppress each other more.</p>
+      <p><em>σ plasticity:</em> each pixel × octave × orientation channel raises its own σ² toward its long-run energy (τ_s). Because the readout keeps the original σ, an adapted channel responds less to a later test: the aftereffect is local, scale-specific and orientation-specific. <em>Cross-orientation reweighting:</em> orientations that are active at the same time and place come to suppress each other more (τ_w). The rule averages the product of their activities frame by frame, so orientations that only alternate there learn nothing.</p>
       <p>Run the adapt → test protocol with the loop on. A 45° adaptor fills the left half for 10 s, then a 20% test fills both halves. On the same-orientation test the left half comes out visibly weaker. On the orthogonal test it barely differs. With the loop off, the two halves match: that is plain ORGaNICs.</p>
       <p>The CRF panel tracks the most-adapted spot in the frame. The dashed curve is plain ORGaNICs. Lime is the adapted orientation’s CRF now, with faded copies from 5–30 s ago. Teal is the orthogonal orientation at the same spot. During the adaptor the lime curve slides rightward (contrast gain) while teal barely moves; the strip below shows both σ shifts rising and decaying over time.</p>`,
     analogy: `<b>The circuit alone</b> is like an auto-exposure that only ever looks at the current frame. With this loop it carries a slowly fading, orientation-tuned memory of what it has been looking at, much like a contrast-adaptation aftereffect.`,
     controls: () => [makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'),
+      makeCtl('tauW'),
       h('button', { class: 'bigbtn', type: 'button', onclick: () => chooseSource('demo', 'adapt') }, h('b', {}, 'Run adapt → test protocol'), h('span', {}, '16 s cycle; alternates same- and orthogonal-orientation tests.')),
       h('button', { class: 'bigbtn', type: 'button', onclick: () => { glp && glp.resetAdapt(); status('Adaptation state cleared.'); } }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Clear the learned σ shifts.'))],
     views: ['adaptcrf', 'eq'] },
@@ -542,7 +544,7 @@ function buildWorkshop() {
     grp('Time'), makeCtl('Ty'), makeCtl('taua'),
     grp('Attention'), makeCtl('attOn'), makeCtl('attW'), makeCtl('attDb'), oriChips(), makeCtl('featOn'), makeCtl('featDb'),
     grp('Memory'), makeCtl('holdDecay'), makeCtl('readout'),
-    h('div', { class: 'group-title ext' }, 'Adaptation — our extension, not ORGaNICs'), makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'),
+    h('div', { class: 'group-title ext' }, 'Adaptation — our extension, not ORGaNICs'), makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'), makeCtl('tauW'),
     h('button', { class: 'bigbtn', type: 'button', onclick: () => chooseSource('demo', 'adapt') }, h('b', {}, 'Adapt → test protocol'), h('span', {}, 'Demo scene for the adaptation loop.')),
     grp('Output'), makeCtl('mix'), makeCtl('mirror'),
     h('button', { class: 'bigbtn', type: 'button', onclick: () => { state = { ...DEFAULTS }; syncAll(); changed(); } }, h('b', {}, 'Reset all'), h('span', {}, 'Double-click any slider to reset just that one.')));
@@ -655,4 +657,4 @@ function init() {
 }
 init();
 
-window.__organicsVideo = { state: () => state, rt, glp: () => glp, chooseSource, showStep, setView, setHold, setMode, stats: () => lastStats };
+window.__organicsVideo = { state: () => state, rt, glp: () => glp, demo: () => demo, chooseSource, showStep, setView, setHold, setMode, stats: () => lastStats };

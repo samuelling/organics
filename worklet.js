@@ -29,10 +29,12 @@
  *   sigma plasticity:  tau_s dS_j/dt = -S_j + P_j        (P_j = pooled energy W(|y|^2 a))
  *                      sigma_j^2 = sigma0^2 + k_s S_j     (used in the a equation only;
  *                      the readout keeps sigma0, so adaptation shows as reduced output)
- *   W reweighting:     tau_w dDW_jk/dt = -DW_jk + k_w s_j s_k,  j != k
- *                      s_j = R_j / max_k R_k, R_j = slow average of the band's own |y|^2 a
- *                      (co-active bands come to suppress each other more; product of slow
- *                       relative activities is used as the co-activation estimate)
+ *   W reweighting:     tau_w dDW_jk/dt = -DW_jk + k_w <E^_j E^_k>,  j != k
+ *                      E^_j(t) = E_j(t) / M,  E_j = the band's own |y|^2 a this frame,
+ *                      M = running (tau_w) average of the peak band energy max_j E_j(t).
+ *                      The product is formed every frame and THEN averaged, so bands that
+ *                      are merely both busy at different moments learn nothing; only bands
+ *                      that are active at the same time come to suppress each other more.
  * Inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger & Landy 2016;
  * Aschner et al. 2018), but the rules and parameters here are ours.
  * ---------------------------------------------------------------------------
@@ -162,7 +164,8 @@ class OrganicsCore {
     this.W = new Float64Array(nB * nB);
     // [our extension] adaptation state
     this.S = new Float64Array(nB);          // slow pooled energy
-    this.R = new Float64Array(nB);          // slow own energy
+    this.Eh = new Float64Array(nB);         // per-frame scaled band activity
+    this.M = 0;                             // running peak band energy
     this.dW = new Float64Array(nB * nB);    // adaptive reweighting of W
     this.poolE = new Float64Array(nB);      // last pooled energy (drive - sigma^2)
     this.sig2 = new Float64Array(nB);       // effective sigma^2 per band
@@ -214,7 +217,7 @@ class OrganicsCore {
     this.setParams({});
   }
 
-  resetAdapt() { this.S.fill(0); this.R.fill(0); this.dW.fill(0); }
+  resetAdapt() { this.S.fill(0); this.dW.fill(0); this.M = 0; }
 
   reset() {
     const s = Math.pow(10, this.params.sigmaDb / 20);
@@ -398,19 +401,22 @@ class OrganicsCore {
       else if (h < 1) {
         const kS = (1 - Math.exp(-dtF / Math.max(0.5, P.tauSigma))) * (1 - h);
         const kW = (1 - Math.exp(-dtF / Math.max(0.5, P.tauW))) * (1 - h);
-        const R = this.R; let rMax = 1e-20;
+        const Eh = this.Eh; let eMax = 0;
         for (let j = 0; j < nB; j++) {
           S[j] += (this.poolE[j] - S[j]) * kS;
-          R[j] += (eB[j] * (a[j] > 0 ? a[j] : 0) - R[j]) * kW;
-          if (R[j] > rMax) rMax = R[j];
+          Eh[j] = eB[j] * (a[j] > 0 ? a[j] : 0);
+          if (Eh[j] > eMax) eMax = Eh[j];
         }
+        this.M += (eMax - this.M) * kW;
+        const scale = 1 / (this.M + 10 * s2);   // floor keeps silence from looking "co-active"
+        for (let j = 0; j < nB; j++) Eh[j] = Math.min(4, Eh[j] * scale);
         for (let j = 0; j < nB; j++) {
-          const sj = R[j] / rMax;
+          const ej = Eh[j];
           for (let q = 0; q < nB; q++) {
             if (q === j) continue;
-            const sq = R[q] / rMax;
             const idx = j * nB + q;
-            dW[idx] += (P.adaptW * sj * sq - dW[idx]) * kW;
+            // average of the product (co-activation), not product of averages
+            dW[idx] += (P.adaptW * ej * Eh[q] - dW[idx]) * kW;
           }
         }
       }

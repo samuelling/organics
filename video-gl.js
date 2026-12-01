@@ -19,9 +19,11 @@
  * ORGaNICs has fixed sigma and W. We add a slow outer loop per pixel/octave/orientation:
  *   S <- slow average of the channel's own pooled energy E_self   (time constant tau_s)
  *   sigma_theta^2 = sigma0^2 + k_s S_theta          (modulator only; readout keeps sigma0)
- *   extra cross-orientation weight between theta and theta' = k_w s_theta s_theta',
- *   s = S / (S + 10 sigma0^2)                       (co-active orientations come to suppress
- *                                                    each other more)
+ *   extra cross-orientation weight between theta and theta' = k_w C_theta,theta',
+ *   C = tau_w running average of the PRODUCT E^_theta E^_theta' formed every frame,
+ *   E^ = E_self / (M + sigma0^2), M = running average of the pixel's peak channel energy.
+ *   Orientations active at the same time and place come to suppress each other more;
+ *   orientations that merely alternate there do not.
  * Inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger & Landy 2016;
  * Aschner et al. 2018); the rules and parameters are ours.
  * ---------------------------------------------------------------------------
@@ -78,7 +80,7 @@ const FS = {
       for (int i=-24;i<=24;i++){ if (i < -rad || i > rad) continue; float w = exp(-0.5*float(i*i)/(uSig*uSig));
         s += w*tf(uSrc, p + ivec2(uDir)*i); wt += w; }
       o = s/wt; }`,
-  aupd: `uniform sampler2D uA, uEl, uEs, uEf, uEc, uSad; uniform float uHasF, uHasC;
+  aupd: `uniform sampler2D uA, uEl, uEs, uEf, uEc, uSad, uC1, uC2; uniform float uHasF, uHasC;
     uniform float uS2, uWs, uWx, uWsur, uKiso, uWsc, uKa, uH, uAd, uKs, uKw;
     void main(){ ivec2 p = ivec2(gl_FragCoord.xy);
       vec4 a = tf(uA,p); vec4 el = tf(uEl,p); float sl = dot(el, vec4(1.0));
@@ -90,9 +92,26 @@ const FS = {
       if (n > 0.0) sc /= n;
       vec4 drive = uS2 + uWs*el + uWx*cross + uWsur*sur + uWsc*sc;
       // [our extension — not ORGaNICs] adapted sigma and reweighted cross-orientation pool
-      vec4 S = tf(uSad,p); vec4 sh = S / (S + 10.0*uS2);
-      drive += uAd * (uKs*S + uKw * sh * (dot(sh, el) - sh*el));
+      vec4 S = tf(uSad,p);
+      // co-activation matrix C (6 pairs): c1 = (01, 02, 03, 12), c2.rg = (13, 23)
+      vec4 c1 = tf(uC1,p); vec2 c2 = tf(uC2,p).rg; vec4 xr;
+      xr.r = c1.r*el.g + c1.g*el.b + c1.b*el.a;
+      xr.g = c1.r*el.r + c1.a*el.b + c2.r*el.a;
+      xr.b = c1.g*el.r + c1.a*el.g + c2.g*el.a;
+      xr.a = c1.b*el.r + c2.r*el.g + c2.g*el.b;
+      drive += uAd * (uKs*S + uKw*xr);
       o = a + (drive - a) * uKa * (1.0 - uH); }`,
+  cad1: `uniform sampler2D uC1, uC2, uEl; uniform float uK, uAd, uS2;
+    void main(){ ivec2 p = ivec2(gl_FragCoord.xy); vec4 C = tf(uC1,p);
+      vec4 e = min(tf(uEl,p) / (tf(uC2,p).b + uS2), vec4(4.0));
+      vec4 prod = vec4(e.r*e.g, e.r*e.b, e.r*e.a, e.g*e.b);
+      o = uAd > 0.5 ? C + (prod - C) * uK : vec4(0.0); }`,
+  cad2: `uniform sampler2D uC2, uEl; uniform float uK, uAd, uS2;
+    void main(){ ivec2 p = ivec2(gl_FragCoord.xy); vec4 C = tf(uC2,p); vec4 el = tf(uEl,p);
+      vec4 e = min(el / (C.b + uS2), vec4(4.0));
+      vec2 prod = vec2(e.g*e.a, e.b*e.a);
+      float mx = max(max(el.r, el.g), max(el.b, el.a));
+      o = uAd > 0.5 ? vec4(C.rg + (prod - C.rg) * uK, C.b + (mx - C.b) * uK, 0.0) : vec4(0.0); }`,
   sadapt: `uniform sampler2D uS, uEl; uniform float uK, uAd;
     void main(){ ivec2 p = ivec2(gl_FragCoord.xy); vec4 S = tf(uS,p);
       o = uAd > 0.5 ? S + (tf(uEl,p) - S) * uK : vec4(0.0); }`,
@@ -217,6 +236,7 @@ export class OrganicsGL {
         B: T(w, h), Z: T(w, h), Y: [T(w, h), T(w, h)], A: [T(w, h), T(w, h)], E: T(w, h),
         T1: T(w, h), El: T(w, h), Es: T(w, h), Bo: T(w, h), Go: T(w, h),
         Sad: [T(w, h), T(w, h)],   // [our extension] slow adaptation state
+        C1: [T(w, h), T(w, h)], C2: [T(w, h), T(w, h)],   // [our extension] orientation co-activation
       });
       this.lv.push(o);
       w = Math.max(1, Math.ceil(w / 2)); h = Math.max(1, Math.ceil(h / 2));
@@ -300,13 +320,19 @@ export class OrganicsGL {
         uHasF: l > 0 ? 1 : 0, uHasC: l < L - 1 ? 1 : 0,
         uS2: sigma * sigma, uWs: P.wSelf, uWx: P.wX, uWsur: P.wSur, uKiso: P.kIso, uWsc: P.wScale, uKa: kA, uH: h,
         uAd: P.adaptOn && !this.clearAdapt ? 1 : 0, uKs: P.adaptSigma, uKw: P.adaptW,
-      }, { uA: o.A[cur], uEl: o.El, uEs: o.Es, uEf: l > 0 ? lv[l - 1].El : o.El, uEc: l < L - 1 ? lv[l + 1].El : o.El, uSad: o.Sad[this.sping] });
+      }, { uA: o.A[cur], uEl: o.El, uEs: o.Es, uEf: l > 0 ? lv[l - 1].El : o.El, uEc: l < L - 1 ? lv[l + 1].El : o.El, uSad: o.Sad[this.sping], uC1: o.C1[this.sping], uC2: o.C2[this.sping] });
     }
     // [our extension — not ORGaNICs] slow adaptation state
     {
       const kS = (1 - Math.exp(-dt / Math.max(0.2, P.tauSigma))) * (1 - h);
       const on = P.adaptOn && !this.clearAdapt ? 1 : 0;
-      for (let l = 0; l < L; l++) this.pass('sadapt', lv[l].Sad[1 - this.sping], { uK: kS, uAd: on }, { uS: lv[l].Sad[this.sping], uEl: lv[l].El });
+      const kW = (1 - Math.exp(-dt / Math.max(0.2, P.tauW))) * (1 - h), s2 = sigma * sigma, cur2 = this.sping, nx2 = 1 - cur2;
+      for (let l = 0; l < L; l++) {
+        const o = lv[l];
+        this.pass('sadapt', o.Sad[nx2], { uK: kS, uAd: on }, { uS: o.Sad[cur2], uEl: o.El });
+        this.pass('cad1', o.C1[nx2], { uK: kW, uAd: on, uS2: s2 }, { uC1: o.C1[cur2], uC2: o.C2[cur2], uEl: o.El });
+        this.pass('cad2', o.C2[nx2], { uK: kW, uAd: on, uS2: s2 }, { uC2: o.C2[cur2], uEl: o.El });
+      }
       this.sping = 1 - this.sping; this.clearAdapt = false;
     }
     const wet = P.bypass ? 0 : P.mix;
