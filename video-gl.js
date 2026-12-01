@@ -13,6 +13,18 @@
  * then the pyramid is collapsed: exact reconstruction when the gain is 1.
  *
  * Channel order (stimulus orientation, y-up image coords): R = | (90°), G = \ (135°), B = — (0°), A = / (45°)
+ *
+ * ---------------------------------------------------------------------------
+ * ADAPTATION — OUR EXTENSION, NOT PART OF ORGaNICs (off by default).
+ * ORGaNICs has fixed sigma and W. We add a slow outer loop per pixel/octave/orientation:
+ *   S <- slow average of the channel's own pooled energy E_self   (time constant tau_s)
+ *   sigma_theta^2 = sigma0^2 + k_s S_theta          (modulator only; readout keeps sigma0)
+ *   extra cross-orientation weight between theta and theta' = k_w s_theta s_theta',
+ *   s = S / (S + 10 sigma0^2)                       (co-active orientations come to suppress
+ *                                                    each other more)
+ * Inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger & Landy 2016;
+ * Aschner et al. 2018); the rules and parameters are ours.
+ * ---------------------------------------------------------------------------
  */
 
 const VS = `#version 300 es
@@ -66,8 +78,8 @@ const FS = {
       for (int i=-24;i<=24;i++){ if (i < -rad || i > rad) continue; float w = exp(-0.5*float(i*i)/(uSig*uSig));
         s += w*tf(uSrc, p + ivec2(uDir)*i); wt += w; }
       o = s/wt; }`,
-  aupd: `uniform sampler2D uA, uEl, uEs, uEf, uEc; uniform float uHasF, uHasC;
-    uniform float uS2, uWs, uWx, uWsur, uKiso, uWsc, uKa, uH;
+  aupd: `uniform sampler2D uA, uEl, uEs, uEf, uEc, uSad; uniform float uHasF, uHasC;
+    uniform float uS2, uWs, uWx, uWsur, uKiso, uWsc, uKa, uH, uAd, uKs, uKw;
     void main(){ ivec2 p = ivec2(gl_FragCoord.xy);
       vec4 a = tf(uA,p); vec4 el = tf(uEl,p); float sl = dot(el, vec4(1.0));
       vec4 cross = (sl - el) / 3.0;
@@ -77,7 +89,13 @@ const FS = {
       if (uHasC > 0.5) { sc += bil(uEc, vec2(p)*0.5+0.5); n += 1.0; }
       if (n > 0.0) sc /= n;
       vec4 drive = uS2 + uWs*el + uWx*cross + uWsur*sur + uWsc*sc;
+      // [our extension — not ORGaNICs] adapted sigma and reweighted cross-orientation pool
+      vec4 S = tf(uSad,p); vec4 sh = S / (S + 10.0*uS2);
+      drive += uAd * (uKs*S + uKw * sh * (dot(sh, el) - sh*el));
       o = a + (drive - a) * uKa * (1.0 - uH); }`,
+  sadapt: `uniform sampler2D uS, uEl; uniform float uK, uAd;
+    void main(){ ivec2 p = ivec2(gl_FragCoord.xy); vec4 S = tf(uS,p);
+      o = uAd > 0.5 ? S + (tf(uEl,p) - S) * uK : vec4(0.0); }`,
   readout: `uniform sampler2D uZ, uY, uA, uB; uniform float uSig, uD, uRd, uMk, uWet; uniform vec2 uSizeL;
     void main(){ ivec2 p = ivec2(gl_FragCoord.xy);
       vec4 z = tf(uZ,p), y = tf(uY,p);
@@ -98,8 +116,8 @@ const FS = {
       float outE = dot(el * pow(vec4(uSig)/ap, vec4(2.0*uD)), vec4(1.0)) * uMk*uMk;
       float apm = dot(ap, vec4(0.25));
       o = vec4(inE, outE, uTauY/apm, apm); }`,
-  composite: `uniform sampler2D uVid, uG0, uO0, uAm, uEm; uniform vec2 uSize, uS0, uSm;
-    uniform float uMirror, uMode, uWipe, uSig, uD, uTauY, uAttOn, uFeatOn, uHold;
+  composite: `uniform sampler2D uVid, uG0, uO0, uAm, uEm, uSm2; uniform vec2 uSize, uS0, uSm;
+    uniform float uMirror, uMode, uWipe, uSig, uD, uTauY, uAttOn, uFeatOn, uHold, uKs;
     vec3 hue(float h){ return clamp(abs(mod(h*6.0+vec3(0.0,4.0,2.0),6.0)-3.0)-1.0, 0.0, 1.0); }
     void main(){ vec2 uv = gl_FragCoord.xy / uSize; vec2 vu = uv; if (uMirror > 0.5) vu.x = 1.0 - vu.x;
       vec3 rgb = texture(uVid, vu).rgb;
@@ -114,6 +132,8 @@ const FS = {
         c = mix(vec3(g*0.55), vec3(0.94,0.65,0.25), pow(t, 0.8)); }
       else if (uMode < 4.5) { float tau = uTauY / dot(ap, vec4(0.25)); float t = clamp((log(tau)/log(10.0) - log(2.0)/log(10.0)) / 3.0, 0.0, 1.0);
         c = mix(vec3(0.37,0.83,0.77), vec3(0.06,0.07,0.08), t) * (0.35 + 0.65*g); c = mix(c, vec3(0.37,0.83,0.77)*0.2, 0.0); }
+      else if (uMode > 5.5) { vec4 S = bil(uSm2, uv*uSm); float sh = dot(vec4(0.25), 10.0*log(1.0 + uKs*S/(uSig*uSig))/log(10.0));
+        float t = clamp(sh/20.0, 0.0, 1.0); c = mix(vec3(g*0.5), vec3(0.78,0.86,0.43), pow(t, 0.7)); }
       else { vec4 e = bil(uEm, uv*uSm); float s = dot(e, vec4(1.0));
         vec3 h = (e.r*hue(0.5) + e.g*hue(0.75) + e.b*hue(0.0) + e.a*hue(0.25)) / max(s, 1e-12);
         float v = clamp((log(s + 1e-9)/log(10.0) + 6.0) / 4.5, 0.0, 1.0); c = h * v; }
@@ -194,6 +214,7 @@ export class OrganicsGL {
       if (l < this.L) Object.assign(o, {
         B: T(w, h), Z: T(w, h), Y: [T(w, h), T(w, h)], A: [T(w, h), T(w, h)], E: T(w, h),
         T1: T(w, h), El: T(w, h), Es: T(w, h), Bo: T(w, h), Go: T(w, h),
+        Sad: [T(w, h), T(w, h)],   // [our extension] slow adaptation state
       });
       this.lv.push(o);
       w = Math.max(1, Math.ceil(w / 2)); h = Math.max(1, Math.ceil(h / 2));
@@ -201,7 +222,7 @@ export class OrganicsGL {
     const top = this.lv[this.L];
     this.R = [T(top.w, top.h), T(top.w, top.h)];
     this.statsT = T(this.statsW, this.statsH);
-    this.ping = 0; this.rping = 0; this.first = true;
+    this.ping = 0; this.rping = 0; this.sping = 0; this.first = true; this.clearAdapt = true;
   }
 
   pass(name, target, uni = {}, texs = {}) {
@@ -275,7 +296,15 @@ export class OrganicsGL {
       this.pass('aupd', o.A[nxt], {
         uHasF: l > 0 ? 1 : 0, uHasC: l < L - 1 ? 1 : 0,
         uS2: sigma * sigma, uWs: P.wSelf, uWx: P.wX, uWsur: P.wSur, uKiso: P.kIso, uWsc: P.wScale, uKa: kA, uH: h,
-      }, { uA: o.A[cur], uEl: o.El, uEs: o.Es, uEf: l > 0 ? lv[l - 1].El : o.El, uEc: l < L - 1 ? lv[l + 1].El : o.El });
+        uAd: P.adaptOn && !this.clearAdapt ? 1 : 0, uKs: P.adaptSigma, uKw: P.adaptW,
+      }, { uA: o.A[cur], uEl: o.El, uEs: o.Es, uEf: l > 0 ? lv[l - 1].El : o.El, uEc: l < L - 1 ? lv[l + 1].El : o.El, uSad: o.Sad[this.sping] });
+    }
+    // [our extension — not ORGaNICs] slow adaptation state
+    {
+      const kS = (1 - Math.exp(-dt / Math.max(0.2, P.tauSigma))) * (1 - h);
+      const on = P.adaptOn && !this.clearAdapt ? 1 : 0;
+      for (let l = 0; l < L; l++) this.pass('sadapt', lv[l].Sad[1 - this.sping], { uK: kS, uAd: on }, { uS: lv[l].Sad[this.sping], uEl: lv[l].El });
+      this.sping = 1 - this.sping; this.clearAdapt = false;
     }
     const wet = P.bypass ? 0 : P.mix;
     const mk = Math.pow(10, P.makeupDb / 20);
@@ -314,17 +343,18 @@ export class OrganicsGL {
     }
   }
 
-  reset() { this.first = true; }
+  reset() { this.first = true; this.clearAdapt = true; }
+  resetAdapt() { this.clearAdapt = true; }
 
   draw(P, mode) {
     if (!this.last) return;
     const ml = Math.min(2, this.L - 1), m = this.lv[ml];
-    const modes = { output: 0, input: 1, wipe: 2, gain: 3, time: 4, orient: 5 };
+    const modes = { output: 0, input: 1, wipe: 2, gain: 3, time: 4, orient: 5, adapt: 6 };
     this.pass('composite', null, {
       uSize: [this.canvas.width, this.canvas.height], uS0: [this.lv[0].w, this.lv[0].h], uSm: [m.w, m.h],
       uMirror: P.mirror ? 1 : 0, uMode: modes[mode] ?? 0, uWipe: P.wipe, uSig: this.last.sigma, uD: P.depth,
-      uTauY: this.last.tauY * 1000, uAttOn: P.attOn ? 1 : 0, uHold: P.h,
-    }, { uVid: this.vid, uG0: this.lv[0].G, uO0: this.lv[0].Go, uAm: m.A[this.ping], uEm: m.El });
+      uTauY: this.last.tauY * 1000, uAttOn: P.attOn ? 1 : 0, uHold: P.h, uKs: P.adaptSigma,
+    }, { uVid: this.vid, uG0: this.lv[0].G, uO0: this.lv[0].Go, uAm: m.A[this.ping], uEm: m.El, uSm2: m.Sad[this.sping] });
   }
 
   stats(level = 2) {

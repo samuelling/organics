@@ -22,6 +22,8 @@ const DEFAULTS = {
   Ty: 60, taua: 40,
   attOn: false, attC: [0.5, 0.5], attW: 0.15, attDb: 12, featOn: false, featOri: 0, featDb: 12,
   holdDecay: 6, readout: 0, mirror: true,
+  // our extension (not ORGaNICs): slow adaptation of sigma and the cross-orientation pool
+  adaptOn: false, adaptSigma: 2, tauSigma: 4, adaptW: 1,
 };
 const STORE = 'organics.video.v1';
 let state = { ...DEFAULTS };
@@ -69,6 +71,12 @@ const SCHEMA = {
   readout: { label: 'Read out y directly', min: 0, max: 1, step: 0.01, cls: 'mem', fmt: (v) => `${Math.round(v * 100)}%`,
     hint: '0 = steady-state relation bz/a⁺ (crisp); 1 = the principal cells themselves, with their contrast-dependent lag.' },
   mirror: { label: 'Mirror (selfie view)', toggle: true },
+  adaptOn: { label: 'Adaptation loop on (our extension)', toggle: true, cls: 'ext' },
+  adaptSigma: { label: 'σ plasticity k_s', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
+    hint: 'How far each channel’s σ² is pushed up by its own long-run energy (orientation-, scale- and place-specific).' },
+  tauSigma: { label: 'σ adaptation time τ_s', min: 0.3, max: 60, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s` },
+  adaptW: { label: 'Cross-orientation reweighting k_w', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
+    hint: 'Orientations that are habitually active together at a location come to suppress each other more.' },
 };
 const NORM_PRESETS = [
   { name: 'Gentle', p: { sigmaDb: -26, depth: 0.5, makeupDb: 3 } },
@@ -81,7 +89,7 @@ const POOL_PRESETS = [
   { name: 'Iso surround', p: { wSelf: 1, wX: 0.2, wSur: 1.2, kIso: 1, surSize: 5, wScale: 0 } },
   { name: 'Broad pool', p: { wSelf: 1, wX: 1, wSur: 1, kIso: 0, surSize: 6, wScale: 0.6 } },
 ];
-const MODES = [['output', 'Output'], ['input', 'Input'], ['wipe', 'Wipe'], ['gain', 'Gain map'], ['time', 'Time map'], ['orient', 'Orientation']];
+const MODES = [['output', 'Output'], ['input', 'Input'], ['wipe', 'Wipe'], ['gain', 'Gain map'], ['time', 'Time map'], ['orient', 'Orientation'], ['adapt', 'Adapt map', 'ext']];
 
 /* ------------------------------------------------------------------ sources */
 let glp = null, glErr = null;
@@ -97,14 +105,14 @@ function stopCam(reason) {
 }
 function setSrcButtons(kind) { document.querySelectorAll('.src').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.src === kind))); }
 
-async function chooseSource(kind) {
+async function chooseSource(kind, scene) {
   if (kind === 'file') { $('#fileInput').click(); return; }
   if (kind !== 'cam') stopCam();
   if (videoEl && kind !== 'file') { videoEl.pause(); }
   setSrcButtons(kind);
   if (kind === 'demo') {
-    srcKind = 'demo'; playing = true; demo.t0 = performance.now(); state.mirror = false; syncCtl('mirror');
-    status('Demo stimuli: centre–surround, plaid, contrast ramp, moving bars.');
+    srcKind = 'demo'; playing = true; demo.t0 = performance.now(); demo.mode = scene || 'probes'; state.mirror = false; syncCtl('mirror');
+    status(demo.mode === 'adapt' ? 'Adapt → test protocol: 10 s adaptor on the left half, then a 20% test across both halves.' : 'Demo stimuli: centre–surround, plaid, contrast ramp, moving bars.');
   } else if (kind === 'cam') {
     srcKind = 'cam';
     try {
@@ -197,7 +205,7 @@ function makeCtl(key) {
   if (s.toggle) {
     const input = h('input', { type: 'checkbox' }); input.checked = !!state[key];
     input.addEventListener('change', () => { state[key] = input.checked; syncCtl(key); changed(); });
-    el = h('label', { class: 'toggle' }, input, s.label); el._input = input;
+    el = h('label', { class: `toggle ${s.cls || ''}` }, input, s.label); el._input = input;
   } else {
     const id = `v-${key}-${Math.random().toString(36).slice(2, 7)}`;
     const input = h('input', { type: 'range', id, min: s.log ? 0 : s.min, max: s.log ? 1000 : s.max, step: s.log ? 1 : (s.step || 0.01) });
@@ -239,7 +247,7 @@ function oriChips() {
 }
 function modeChips() {
   const wrap = $('#modes'); wrap.innerHTML = '';
-  MODES.forEach(([k, name]) => wrap.append(h('button', { type: 'button', 'data-mode': k, onclick: () => setMode(k) }, name)));
+  MODES.forEach(([k, name, cls]) => wrap.append(h('button', { type: 'button', class: cls || '', 'data-mode': k, onclick: () => setMode(k) }, name)));
   paintModes();
 }
 function setMode(k) { rt.mode = k; paintModes(); }
@@ -247,6 +255,7 @@ const MODE_LEGEND = {
   output: '', input: '', wipe: 'left: input · right: output — drag to move',
   gain: 'amber = gain reduction, 0 → −24 dB',
   time: 'bright = fast (short τ_y/a⁺), dark = slow',
+  adapt: '<span style="color:var(--ext)">lime = σ raised by adaptation, 0 → +20 dB · our extension, not ORGaNICs</span>',
   orient: '<span style="color:#5fd3c4">|</span> <span style="color:#8000ff">\\</span> <span style="color:#ff3b3b">—</span> <span style="color:#a0ff00">/</span> · brightness = energy',
 };
 function paintModes() {
@@ -336,6 +345,7 @@ class EqView {
     const s = Math.pow(10, state.sigmaDb / 20), am = sa / n;
     this.live.innerHTML = `mean over the frame (2nd octave): local contrast ${(100 * sin / n).toFixed(1)}% · <span class="a">a⁺ = ${am.toPrecision(3)}</span> (σ = ${s.toPrecision(3)})<br>
       gain (σ/a⁺)<sup>d</sup> ≈ <span class="a">${(20 * state.depth * Math.log10(s / am)).toFixed(1)} dB</span> · τ<sub>y</sub>/a⁺ ≈ <span class="y">${fmtMs(st / n)}</span>
+      ${state.adaptOn ? '<br><span style="color:var(--ext)">+ adaptation loop on (our extension, not ORGaNICs)</span>' : ''}
       ${rt.h > 0.01 ? `<br><span class="h">hold ${Math.round(rt.h * 100)}% — input gate closed, recurrent gate open</span>` : ''}`;
   }
 }
@@ -395,6 +405,15 @@ const STEPS = [
       return [big, makeCtl('holdDecay'), makeCtl('readout')];
     },
     views: ['eq'] },
+  { t: 'Adaptation', k: 'our extension', ext: true, mode: 'wipe',
+    lede: `<p class="extnote"><b>Not part of ORGaNICs.</b> Steps 1–6 are the published circuit, where σ and W are fixed and the only memory of past input is a’s time constant τₐ. So ORGaNICs recalibrates to the current contrast within tens of milliseconds and keeps no aftereffect. This step adds a slow outer loop that <em>we</em> designed on top of it. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger &amp; Landy 2016; Aschner et al. 2018), but the rules and parameters are ours.</p>
+      <p><em>σ plasticity:</em> each pixel × octave × orientation channel raises its own σ² toward its long-run energy (τ_s). Because the readout keeps the original σ, an adapted channel responds less to a later test: the aftereffect is local, scale-specific and orientation-specific. <em>Cross-orientation reweighting:</em> orientations that are active together at a location come to suppress each other more.</p>
+      <p>Run the adapt → test protocol with the loop on. A 45° adaptor fills the left half for 10 s, then a 20% test fills both halves. On the same-orientation test the left half comes out visibly weaker. On the orthogonal test it barely differs. With the loop off, the two halves match: that is plain ORGaNICs.</p>`,
+    analogy: `<b>The circuit alone</b> is like an auto-exposure that only ever looks at the current frame. With this loop it carries a slowly fading, orientation-tuned memory of what it has been looking at, much like a contrast-adaptation aftereffect.`,
+    controls: () => [makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'),
+      h('button', { class: 'bigbtn', type: 'button', onclick: () => chooseSource('demo', 'adapt') }, h('b', {}, 'Run adapt → test protocol'), h('span', {}, '16 s cycle; alternates same- and orthogonal-orientation tests.')),
+      h('button', { class: 'bigbtn', type: 'button', onclick: () => { glp && glp.resetAdapt(); status('Adaptation state cleared.'); } }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Clear the learned σ shifts.'))],
+    views: ['eq'] },
   { t: 'Record', k: 'mix and capture', mode: 'output',
     lede: `<p>Choose what to capture with the view chips under the picture (output, a wipe, or any of the maps), then record. The recording is the canvas exactly as shown.</p>
       <p>Everything runs on the GPU at up to 960 px. The pyramid reconstructs the input exactly when the circuit is bypassed.</p>`,
@@ -408,8 +427,8 @@ let stepIdx = 0;
 const visited = new Set([0]);
 function buildSteps() {
   const nav = $('#steps'); nav.innerHTML = '';
-  STEPS.forEach((s, i) => nav.append(h('button', { type: 'button', 'aria-current': i === stepIdx ? 'step' : false, class: visited.has(i) && i !== stepIdx ? 'done' : '', onclick: () => showStep(i) },
-    h('span', { class: 'n' }, `${i + 1}`), h('span', { class: 't' }, s.t), h('span', { class: 'k' }, s.k))));
+  STEPS.forEach((s, i) => nav.append(h('button', { type: 'button', 'aria-current': i === stepIdx ? 'step' : false, class: `${visited.has(i) && i !== stepIdx ? 'done' : ''} ${s.ext ? 'ext' : ''}`, onclick: () => showStep(i) },
+    h('span', { class: 'n' }, `${i + 1}`), h('span', { class: 't' }, s.t, s.ext ? h('span', { class: 'extbadge' }, 'extension') : null), h('span', { class: 'k' }, s.ext ? 'ours, not ORGaNICs' : s.k))));
 }
 function makePlot(k) {
   if (k === 'crf') return new Plot('Local contrast response — one grating in its own pool', 'crf').el;
@@ -425,8 +444,8 @@ function showStep(i) {
   const card = $('#stepcard'); card.innerHTML = '';
   const vw = h('div', { class: 'views' }, stage, ...s.views.map(makePlot));
   card.append(...[
-    h('div', { class: 'kicker' }, `Step ${stepIdx + 1} of ${STEPS.length} · ${s.k}`),
-    h('h2', {}, s.t),
+    h('div', { class: `kicker ${s.ext ? 'ext' : ''}` }, s.ext ? `Step ${stepIdx + 1} of ${STEPS.length} · our extension — not part of ORGaNICs` : `Step ${stepIdx + 1} of ${STEPS.length} · ${s.k}`),
+    h('h2', {}, s.t, s.ext ? h('span', { class: 'extbadge big' }, 'our extension') : null),
     h('div', { class: 'lede', html: s.lede }),
     s.analogy ? h('div', { class: 'analogy', html: s.analogy }) : null,
     h('div', { class: 'stepbody' }, h('div', { class: 'controls' }, ...s.controls()), vw),
@@ -447,6 +466,8 @@ function buildWorkshop() {
     grp('Time'), makeCtl('Ty'), makeCtl('taua'),
     grp('Attention'), makeCtl('attOn'), makeCtl('attW'), makeCtl('attDb'), oriChips(), makeCtl('featOn'), makeCtl('featDb'),
     grp('Memory'), makeCtl('holdDecay'), makeCtl('readout'),
+    h('div', { class: 'group-title ext' }, 'Adaptation — our extension, not ORGaNICs'), makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'),
+    h('button', { class: 'bigbtn', type: 'button', onclick: () => chooseSource('demo', 'adapt') }, h('b', {}, 'Adapt → test protocol'), h('span', {}, 'Demo scene for the adaptation loop.')),
     grp('Output'), makeCtl('mix'), makeCtl('mirror'),
     h('button', { class: 'bigbtn', type: 'button', onclick: () => { state = { ...DEFAULTS }; syncAll(); changed(); } }, h('b', {}, 'Reset all'), h('span', {}, 'Double-click any slider to reset just that one.')));
   wsGrid = h('div', { class: 'ws-views' });

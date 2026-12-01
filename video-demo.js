@@ -14,6 +14,8 @@ export class DemoScene {
     this.gratingFine = this.makeGrating(640, 12);
     this.ramp = this.makeRamp(440, 70, 14);
     this.noise = this.makeNoise(440, 150, 0.06);
+    this.gratingBig = this.makeGrating(1200, 18);
+    this.mode = 'probes';            // 'probes' | 'adapt'
     this.t0 = performance.now();
   }
   makeGrating(size, period) {
@@ -66,8 +68,33 @@ export class DemoScene {
   label(t, x, y) {
     const g = this.g; g.fillStyle = 'rgb(150,150,150)'; g.font = '500 15px Instrument Sans, system-ui, sans-serif'; g.textAlign = 'center'; g.fillText(t, x, y);
   }
+  // Adapt -> test protocol (for our adaptation extension; plain ORGaNICs shows no aftereffect here).
+  // 16 s cycle: 0–10 s adaptor (left half, 45° "/", 80%), 10–14 s full-field 20% test
+  // (same orientation on even cycles, orthogonal 135° "\\" on odd cycles), 14–16 s blank.
+  renderAdapt(t) {
+    const g = this.g, w = this.w, h = this.h;
+    g.globalAlpha = 1; g.fillStyle = 'rgb(128,128,128)'; g.fillRect(0, 0, w, h);
+    const cyc = Math.floor(t / 16), ph = t % 16, drift = (t * 18) % 18;
+    const rect = (x, y, rw, rh, ang, con) => {
+      g.save(); g.beginPath(); g.rect(x, y, rw, rh); g.clip();
+      g.translate(x + rw / 2, y + rh / 2); g.rotate(ang); g.globalAlpha = con;
+      g.drawImage(this.gratingBig, -600 + drift, -600); g.restore();
+    };
+    let msg;
+    if (ph < 10) { rect(0, 40, w / 2, h - 80, Math.PI / 4, 0.8); msg = `ADAPT  ${Math.ceil(10 - ph)} s — left half only, 45° /`; }
+    else if (ph < 14) {
+      const same = cyc % 2 === 0;
+      rect(0, 40, w, h - 80, same ? Math.PI / 4 : -Math.PI / 4, 0.2);
+      msg = same ? 'TEST 20%, same orientation (45° /) — left half was adapted' : 'TEST 20%, orthogonal (135° \\) — left half was adapted';
+    } else msg = 'blank';
+    g.globalAlpha = 1; g.fillStyle = 'rgb(160,160,160)'; g.font = '500 16px Instrument Sans, system-ui, sans-serif'; g.textAlign = 'center';
+    g.fillText(msg, w / 2, 26);
+    g.fillStyle = 'rgb(120,120,120)'; g.fillRect(w / 2 - 1, 40, 2, h - 80);
+    return this.canvas;
+  }
   render() {
     const t = (performance.now() - this.t0) / 1000;
+    if (this.mode === 'adapt') return this.renderAdapt(t);
     const g = this.g, w = this.w, h = this.h;
     g.globalAlpha = 1; g.fillStyle = 'rgb(128,128,128)'; g.fillRect(0, 0, w, h);
     const drift = (t * 18) % 18;

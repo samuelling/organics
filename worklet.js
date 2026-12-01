@@ -21,6 +21,21 @@
  *                            "weighted sidechain")
  *   b_i                    = input gate (attention field)
  * Output gain per bin = (b_i/b_g) (sigma / a+_i)^d   (d = normalization depth)
+ *
+ * ---------------------------------------------------------------------------
+ * ADAPTATION — OUR EXTENSION, NOT PART OF ORGaNICs.
+ * ORGaNICs has fixed sigma and W; its only memory of input statistics is a's
+ * time constant tau_a. We add a slow outer loop (off by default):
+ *   sigma plasticity:  tau_s dS_j/dt = -S_j + P_j        (P_j = pooled energy W(|y|^2 a))
+ *                      sigma_j^2 = sigma0^2 + k_s S_j     (used in the a equation only;
+ *                      the readout keeps sigma0, so adaptation shows as reduced output)
+ *   W reweighting:     tau_w dDW_jk/dt = -DW_jk + k_w s_j s_k,  j != k
+ *                      s_j = R_j / max_k R_k, R_j = slow average of the band's own |y|^2 a
+ *                      (co-active bands come to suppress each other more; product of slow
+ *                       relative activities is used as the co-activation estimate)
+ * Inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger & Landy 2016;
+ * Aschner et al. 2018), but the rules and parameters here are ours.
+ * ---------------------------------------------------------------------------
  */
 
 const TWO_PI = Math.PI * 2;
@@ -145,6 +160,12 @@ class OrganicsCore {
     this.aPlusBand = new Float64Array(nB);
     this.eBand = new Float64Array(nB);
     this.W = new Float64Array(nB * nB);
+    // [our extension] adaptation state
+    this.S = new Float64Array(nB);          // slow pooled energy
+    this.R = new Float64Array(nB);          // slow own energy
+    this.dW = new Float64Array(nB * nB);    // adaptive reweighting of W
+    this.poolE = new Float64Array(nB);      // last pooled energy (drive - sigma^2)
+    this.sig2 = new Float64Array(nB);       // effective sigma^2 per band
     this.bBin = new Float64Array(nb);
     this.aPlusBin = new Float64Array(nb);
     this.gainBin = new Float64Array(nb);
@@ -178,6 +199,12 @@ class OrganicsCore {
       attHz: 2000, attWidth: 3, attDb: 12,
       readout: 0,         // 0 = instantaneous readout b z / a+, 1 = read y itself
       holdDecay: 8,       // s, memory time constant while holding
+      // [our extension — not ORGaNICs] slow adaptation loop
+      adaptOn: false,
+      adaptSigma: 1,      // k_s
+      tauSigma: 8,        // s
+      adaptW: 1,          // k_w
+      tauW: 15,           // s
       makeupDb: 0,
       mix: 1,
       bypass: false,
@@ -187,9 +214,12 @@ class OrganicsCore {
     this.setParams({});
   }
 
+  resetAdapt() { this.S.fill(0); this.R.fill(0); this.dW.fill(0); }
+
   reset() {
     const s = Math.pow(10, this.params.sigmaDb / 20);
     this.a.fill(s * s);
+    this.resetAdapt();
     for (let c = 0; c < this.nCh; c++) {
       this.yRe[c].fill(0); this.yIm[c].fill(0);
       this.dRe[c].fill(1); this.dIm[c].fill(0);
@@ -342,17 +372,49 @@ class OrganicsCore {
       // modulator neurons: tau_a da/dt = -a + sigma^2 + W (|y|^2 a)
       if (h < 1) {
         const k = eA * (1 - h);
+        const adapt = P.adaptOn, dW = this.dW, sig2 = this.sig2;
         for (let j = 0; j < nB; j++) {
-          let drive = s2;
+          // sigma^2 is sigma0^2 unless our adaptation extension is on
+          sig2[j] = adapt ? s2 + P.adaptSigma * this.S[j] : s2;
+          let pool = 0;
           const row = j * nB;
-          for (let q = 0; q < nB; q++) { const w = W[row + q]; if (w) drive += w * eB[q] * (a[q] > 0 ? a[q] : 0); }
-          a[j] += (drive - a[j]) * k;
+          for (let q = 0; q < nB; q++) {
+            const w = adapt ? W[row + q] + dW[row + q] : W[row + q];
+            if (w) pool += w * eB[q] * (a[q] > 0 ? a[q] : 0);
+          }
+          this.poolE[j] = pool;
+          a[j] += (sig2[j] + pool - a[j]) * k;
           if (!(a[j] < 1e6)) a[j] = 1e6;
         }
       }
     }
     // final a+ per bin
     for (let j = 0; j < nB; j++) aPB[j] = Math.sqrt(a[j] > 0 ? a[j] : 0);
+
+    // ---- [our extension — not ORGaNICs] slow adaptation of sigma and W
+    {
+      const dtF = H / this.fs, S = this.S, dW = this.dW;
+      if (!P.adaptOn) { if (S[0] || dW[1]) this.resetAdapt(); }
+      else if (h < 1) {
+        const kS = (1 - Math.exp(-dtF / Math.max(0.5, P.tauSigma))) * (1 - h);
+        const kW = (1 - Math.exp(-dtF / Math.max(0.5, P.tauW))) * (1 - h);
+        const R = this.R; let rMax = 1e-20;
+        for (let j = 0; j < nB; j++) {
+          S[j] += (this.poolE[j] - S[j]) * kS;
+          R[j] += (eB[j] * (a[j] > 0 ? a[j] : 0) - R[j]) * kW;
+          if (R[j] > rMax) rMax = R[j];
+        }
+        for (let j = 0; j < nB; j++) {
+          const sj = R[j] / rMax;
+          for (let q = 0; q < nB; q++) {
+            if (q === j) continue;
+            const sq = R[q] / rMax;
+            const idx = j * nB + q;
+            dW[idx] += (P.adaptW * sj * sq - dW[idx]) * kW;
+          }
+        }
+      }
+    }
 
     // ---- readout & synthesis
     const d = P.depth;
@@ -421,6 +483,7 @@ class OrganicsCore {
     const out = {
       inDb: new Float32Array(nB), outDb: new Float32Array(nB), grDb: new Float32Array(nB),
       tauMs: new Float32Array(nB), aPlus: new Float32Array(nB),
+      adaptDb: new Float32Array(nB), dW: this.params.adaptOn ? Float32Array.from(this.dW) : null,
       inTot: 10 * Math.log10(this.mInTot / Math.max(1, this.meterFrames) + 1e-12),
       outTot: 10 * Math.log10(this.mOutTot / Math.max(1, this.meterFrames) + 1e-12),
       hold: this.h,
@@ -432,6 +495,7 @@ class OrganicsCore {
       out.grDb[j] = 20 * d * Math.log10(sigma / ap);
       out.tauMs[j] = 1000 * tauY / ap;
       out.aPlus[j] = ap;
+      out.adaptDb[j] = this.params.adaptOn ? 10 * Math.log10(1 + this.params.adaptSigma * this.S[j] / (sigma * sigma)) : 0;
       this.mInBand[j] = 0; this.mOutBand[j] = 0;
     }
     this.mInTot = 0; this.mOutTot = 0; this.meterFrames = 0;
@@ -451,6 +515,7 @@ if (typeof registerProcessor !== 'undefined') {
         const msg = e.data;
         if (msg.type === 'params') this.core.setParams(msg.params);
         else if (msg.type === 'reset') this.core.reset();
+        else if (msg.type === 'resetAdapt') this.core.resetAdapt();
       };
       this.port.postMessage({
         type: 'info', latency: this.core.latency, bandHz: Array.from(this.core.bandHz),

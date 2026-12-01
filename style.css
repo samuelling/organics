@@ -11,6 +11,7 @@
   --a: #f0a640;       /* modulators / gain reduction */
   --att: #b48cff;     /* attention gate */
   --hold: #ff6b8b;    /* memory */
+  --ext: #c6dc6e;     /* our extensions (not ORGaNICs) */
   --ok: #8fd16a;
   --radius: 10px;
   --mono: 'JetBrains Mono', ui-monospace, Menlo, monospace;
@@ -190,3 +191,18 @@ body.dragging .drop-hint { display: flex; }
 .ws-views .stage { grid-column: 1 / -1; }
 .video-page .stepbody { grid-template-columns: minmax(250px, 300px) minmax(0, 1fr); }
 .err { border: 1px solid var(--hold); color: var(--ink); background: rgba(255,107,139,0.08); border-radius: 10px; padding: 14px 16px; }
+
+/* ---------- our extensions (not part of ORGaNICs) ---------- */
+.extbadge { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px solid var(--ext); border-radius: 999px; color: var(--ext); font-family: var(--mono); font-size: 10px; line-height: 16px; vertical-align: middle; text-transform: uppercase; letter-spacing: 0.04em; font-style: normal; }
+.extbadge.big { font-size: 11px; line-height: 20px; padding: 0 9px; margin-left: 12px; position: relative; top: -4px; }
+.steps button.ext .k { color: var(--ext); opacity: 0.8; }
+.steps button.ext[aria-current="step"] { box-shadow: inset 2px 0 0 var(--ext); }
+.stepcard .kicker.ext { color: var(--ext); }
+.stepcard .lede .extnote { border: 1px dashed var(--ext); border-radius: 10px; padding: 10px 14px; background: rgba(198,220,110,0.06); }
+.stepcard .lede .extnote b { color: var(--ext); }
+.group-title.ext { color: var(--ext); }
+.ctl.ext output { color: var(--ext); }
+.view.ext-view { border-color: rgba(198,220,110,0.35); }
+.toggle.ext input:checked { background: var(--ext); }
+.modechips button.ext { border-style: dashed; }
+.modechips button.ext.on { color: var(--ext); border-color: var(--ext); }

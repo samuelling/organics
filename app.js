@@ -21,6 +21,8 @@ const DEFAULTS = {
   poolWidth: 2, poolSelf: 1, poolSkew: 0, poolGain: 1,
   attOn: false, attHz: 2600, attWidth: 3, attDb: 12,
   readout: 0, holdDecay: 8, makeupDb: 6, mix: 1,
+  // our extension (not ORGaNICs): slow adaptation of sigma and W
+  adaptOn: false, adaptSigma: 1, tauSigma: 8, adaptW: 1, tauW: 15,
 };
 const STORE = 'organics.v1';
 let state = { ...DEFAULTS };
@@ -66,6 +68,13 @@ const SCHEMA = {
   attDb: { label: 'Input-gate gain b', min: 0, max: 24, step: 0.5, fmt: (v) => `+${v.toFixed(1)} dB`, cls: 'att' },
   holdDecay: { label: 'Memory decay', min: 0.5, max: 60, log: true, fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s`, cls: 'mem',
     hint: 'Time constant of the held activity once the input gate is closed.' },
+  adaptOn: { label: 'Adaptation loop on (our extension)', toggle: true, cls: 'ext' },
+  adaptSigma: { label: 'σ plasticity k_s', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
+    hint: 'How far σ² is pushed up by the long-run pooled energy.' },
+  tauSigma: { label: 'σ adaptation time τ_s', min: 0.5, max: 120, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s` },
+  adaptW: { label: 'Pool reweighting k_w', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
+    hint: 'How much bands that are habitually active together come to suppress each other.' },
+  tauW: { label: 'Reweighting time τ_w', min: 0.5, max: 180, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s` },
   readout: { label: 'Read out y directly', min: 0, max: 1, step: 0.01, fmt: (v) => `${Math.round(v * 100)}%`, cls: 'mem',
     hint: '0 = output follows the steady-state relation bz/a⁺; 1 = hear the principal cells themselves (smeared by τ_y/a⁺).' },
 };
@@ -278,7 +287,7 @@ function makeCtl(key) {
     const input = h('input', { type: 'checkbox' });
     input.checked = !!state[key];
     input.addEventListener('change', () => { state[key] = input.checked; syncCtl(key); sendParams(); });
-    el = h('label', { class: 'toggle' }, input, s.label);
+    el = h('label', { class: `toggle ${s.cls || ''}` }, input, s.label);
     el._input = input;
   } else {
     const id = `c-${key}-${Math.random().toString(36).slice(2, 7)}`;
@@ -640,6 +649,50 @@ class EqView {
   }
 }
 
+class AdaptView extends View {
+  constructor(opts = {}) {
+    super('Adaptation state — our extension, not ORGaNICs', opts.height || 330, '');
+    this.el.classList.add('ext-view');
+    this.canvas.addEventListener('click', (e) => this.pickBand(e, 34, this.W - 44));
+  }
+  draw() {
+    const g = this.g, W = this.W, H = this.H, m = lastMeters;
+    const x0 = 34, w = W - 44, bw = w / NB, top = 6, barH = H * 0.36, hm0 = barH + 26, hmH = H - hm0 - 16;
+    const ext = css('--ext');
+    g.clearRect(0, 0, W, H);
+    g.font = '10px JetBrains Mono, monospace'; g.fillStyle = COL.faint; g.textAlign = 'right';
+    for (const db of [0, 10, 20]) { const y = top + barH - (db / 24) * barH; g.fillText(`+${db}`, x0 - 4, y + 3); g.strokeStyle = COL.line; g.beginPath(); g.moveTo(x0, y + 0.5); g.lineTo(x0 + w, y + 0.5); g.stroke(); }
+    if (!state.adaptOn) {
+      g.fillStyle = COL.dim; g.textAlign = 'center'; g.font = '12px Instrument Sans, sans-serif';
+      g.fillText('Adaptation loop is off — this is plain ORGaNICs.', x0 + w / 2, H / 2);
+      this.sub.textContent = 'off'; return;
+    }
+    if (m && m.adaptDb) {
+      for (let j = 0; j < NB; j++) {
+        const v = Math.min(24, m.adaptDb[j]); g.fillStyle = ext; g.globalAlpha = j === selBand ? 1 : 0.75;
+        g.fillRect(x0 + j * bw + 1, top + barH - (v / 24) * barH, bw - 2, (v / 24) * barH);
+      }
+      g.globalAlpha = 1;
+    }
+    g.fillStyle = COL.faint; g.textAlign = 'left'; g.fillText('σ shift (dB) per band', x0 + 4, top + 10);
+    // ΔW heatmap
+    g.fillText('learned ΔW (row = band being suppressed)', x0 + 4, hm0 - 6);
+    const cw = w / NB, cs = hmH / NB, ox = x0;
+    g.fillStyle = '#0c0d0f'; g.fillRect(ox, hm0, cw * NB, cs * NB);
+    if (m && m.dW) {
+      let mx = 1e-6; for (let i = 0; i < m.dW.length; i++) mx = Math.max(mx, m.dW[i]);
+      for (let j = 0; j < NB; j++) for (let k = 0; k < NB; k++) {
+        const v = m.dW[j * NB + k] / mx; if (v <= 0.02) continue;
+        g.fillStyle = ext; g.globalAlpha = Math.min(1, v); g.fillRect(ox + k * cw, hm0 + (NB - 1 - j) * cs, cw + 0.5, cs + 0.5);
+      }
+      g.globalAlpha = 1;
+    }
+    g.strokeStyle = COL.ink; g.lineWidth = 1; g.strokeRect(ox + 0.5, hm0 + (NB - 1 - selBand) * cs + 0.5, cw * NB - 1, cs - 1);
+    this.freqAxis(x0, w, H - 3);
+    this.sub.textContent = m && m.adaptDb ? `band ${selBand + 1} · ${fmtHz(bandHz[selBand])} · σ +${m.adaptDb[selBand].toFixed(1)} dB` : '';
+  }
+}
+
 function makeView(kind, opts) {
   switch (kind) {
     case 'bands': return new BandsView(opts);
@@ -648,6 +701,7 @@ function makeView(kind, opts) {
     case 'tau': return new TauView(opts);
     case 'pool': return new PoolView(opts);
     case 'eq': return new EqView(opts);
+    case 'adapt': return new AdaptView(opts);
   }
 }
 
@@ -727,6 +781,16 @@ const STEPS = [
     views: ['spectro', 'bands', 'eq'],
   },
   {
+    t: 'Adaptation', k: 'our extension', ext: true,
+    lede: `<p class="extnote"><b>Not part of ORGaNICs.</b> Steps 1–6 are the published circuit, where σ and W are fixed and the only memory of past input is a’s time constant τₐ. So ORGaNICs recalibrates within tens of milliseconds and forgets just as fast. This step adds a slow outer loop that <em>we</em> designed on top of it. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger &amp; Landy 2016; Aschner et al. 2018), but the rules and parameters are ours.</p>
+      <p><em>σ plasticity:</em> each band’s σ² drifts up toward its long-run pooled energy (time constant τ_s). The knee moves to where the material lives, and because the readout keeps the original σ, a probe heard just after a loud passage comes out quieter: an aftereffect that outlasts the adaptor. <em>Pool reweighting:</em> bands that are habitually active together come to suppress each other more (τ_w). That decorrelates them and evens out their levels.</p>
+      <p>Turn it on, let the demo’s loud section play, and listen to the breakdown: it now sits lower and recovers over seconds. The heatmap shows which band pairs have learned to suppress each other.</p>`,
+    analogy: `<b>Plain ORGaNICs is an LA-2A:</b> it responds to what is coming in and forgets within a release time. With this loop it behaves more like a learning dynamic EQ: it learns over many seconds which bands crowd each other and keeps correcting after the material changes.`,
+    controls: () => [makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'), makeCtl('tauW'),
+      h('button', { class: 'bigbtn', type: 'button', onclick: resetAdapt }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Clear the learned σ shifts and ΔW, as if the circuit had just woken up.'))],
+    views: ['adapt', 'bands', 'spectro'],
+  },
+  {
     t: 'Render', k: 'mix and export',
     lede: `<p>Balance processed against dry (the dry path goes through the same perfect-reconstruction filterbank, so there is no comb filtering), then render the file through the circuit offline.</p>
       <p>Latency is 1024 samples (about 21 ms at 48 kHz), the length of the analysis window. The rendered file is time-aligned.</p>`,
@@ -738,11 +802,12 @@ const STEPS = [
 
 let stepIdx = 0;
 const visited = new Set([0]);
+function resetAdapt() { if (node) node.port.postMessage({ type: 'resetAdapt' }); status('Adaptation state cleared.'); }
 function buildSteps() {
   const nav = $('#steps'); nav.innerHTML = '';
   STEPS.forEach((s, i) => {
-    nav.append(h('button', { type: 'button', 'aria-current': i === stepIdx ? 'step' : false, class: visited.has(i) && i !== stepIdx ? 'done' : '', onclick: () => showStep(i) },
-      h('span', { class: 'n' }, `${i + 1}`), h('span', { class: 't' }, s.t), h('span', { class: 'k' }, s.k)));
+    nav.append(h('button', { type: 'button', 'aria-current': i === stepIdx ? 'step' : false, class: `${visited.has(i) && i !== stepIdx ? 'done' : ''} ${s.ext ? 'ext' : ''}`, onclick: () => showStep(i) },
+      h('span', { class: 'n' }, `${i + 1}`), h('span', { class: 't' }, s.t, s.ext ? h('span', { class: 'extbadge' }, 'extension') : null), h('span', { class: 'k' }, s.ext ? 'ours, not ORGaNICs' : s.k)));
   });
 }
 function showStep(i) {
@@ -755,8 +820,8 @@ function showStep(i) {
   const ctls = h('div', { class: 'controls' }, ...s.controls());
   const vw = h('div', { class: 'views' }, ...s.views.map((k) => makeView(k).el));
   card.append(...[
-    h('div', { class: 'kicker' }, `Step ${stepIdx + 1} of ${STEPS.length} · ${s.k}`),
-    h('h2', {}, s.t),
+    h('div', { class: `kicker ${s.ext ? 'ext' : ''}` }, s.ext ? `Step ${stepIdx + 1} of ${STEPS.length} · our extension — not part of ORGaNICs` : `Step ${stepIdx + 1} of ${STEPS.length} · ${s.k}`),
+    h('h2', {}, s.t, s.ext ? h('span', { class: 'extbadge big' }, 'our extension') : null),
     h('div', { class: 'lede', html: s.lede }),
     s.analogy ? h('div', { class: 'analogy', html: s.analogy }) : null,
     h('div', { class: 'stepbody' }, ctls, vw),
@@ -780,11 +845,13 @@ function buildWorkshop() {
     grp('Time'), makeCtl('Ty'), makeCtl('taua'),
     grp('Attention'), makeCtl('attOn'), makeCtl('attHz'), makeCtl('attWidth'), makeCtl('attDb'),
     grp('Memory'), makeCtl('holdDecay'), makeCtl('readout'),
+    h('div', { class: 'group-title ext' }, 'Adaptation — our extension, not ORGaNICs'), makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'), makeCtl('tauW'),
+    h('button', { class: 'bigbtn', type: 'button', onclick: resetAdapt }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Clears learned σ shifts and ΔW.')),
     grp('Output'), makeCtl('makeupDb'), makeCtl('mix'),
     h('button', { class: 'bigbtn', type: 'button', onclick: () => { state = { ...DEFAULTS }; syncAll(); sendParams(); } }, h('b', {}, 'Reset all'), h('span', {}, 'Double-click any slider to reset just that one.')),
   );
   const v = (k, cls) => { const e = makeView(k).el; if (cls) e.classList.add(cls); return e; };
-  const grid = h('div', { class: 'ws-views' }, v('bands', 'wide'), v('spectro', 'wide'), v('transfer'), v('tau'), v('pool'), v('eq'));
+  const grid = h('div', { class: 'ws-views' }, v('bands', 'wide'), v('spectro', 'wide'), v('transfer'), v('tau'), v('pool'), v('eq'), v('adapt', 'wide'));
   ws.append(controls, grid);
 }
 

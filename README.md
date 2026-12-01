@@ -48,3 +48,14 @@ Checks (`dev/test.js`, Node): the steady-state output matches the normalization 
 | hold | input gate closed, recurrent gate open (`W_r = I`), giving iconic memory that decays with the memory time constant |
 
 Output band = `Σ_θ b z_θ (σ/a⁺_θ)^d`, then the pyramid is collapsed. Bypassed, the reconstruction matches the input to 2e-7. Views: output, input, wipe, gain map, time map (`τ_y/a⁺`), orientation energy. The demo stimuli (`video-demo.js`) are a centre–surround grating, a plaid with a ramping mask, a log contrast ramp, and high- and low-contrast bars over noise.
+
+## Our extensions (not part of ORGaNICs)
+
+Everything above implements the published circuit. In ORGaNICs, σ and W are fixed, and the only memory of past input is the modulators' time constant τₐ. So it recalibrates to current input statistics within tens of milliseconds (variance normalization, plus faster integration at high contrast), but it keeps no aftereffect and learns no structure.
+
+The **Adaptation** step (audio and video, off by default) adds a slow outer loop that **we** designed. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger & Landy 2016; Aschner et al. 2018), but the rules and parameters are ours:
+
+- **σ plasticity:** σ² for each band (audio) or each pixel × octave × orientation channel (video) rises toward its long-run energy with time constant τ_s. The readout keeps the original σ, so a probe after an adaptor comes out weaker. This aftereffect outlasts the stimulus and is specific to frequency, or to place, scale and orientation.
+- **Pool reweighting:** channels that are active together come to suppress each other more. On audio this is a learned ΔW between bands (τ_w). On video it is the cross-orientation weights, and it shares τ_s.
+
+Checks: on audio, a −35 dB probe heard right after 10 s of a −6 dB adaptor drops by 17 dB with the loop on (0 dB with it off) and recovers over about 20 s (`dev/adapt.js`). On video, the adapt → test demo gives −3.8 dB for a same-orientation test against −0.6 dB for an orthogonal one, versus −1.0 / −0.3 dB with the loop off.
