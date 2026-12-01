@@ -116,6 +116,8 @@ const FS = {
       float outE = dot(el * pow(vec4(uSig)/ap, vec4(2.0*uD)), vec4(1.0)) * uMk*uMk;
       float apm = dot(ap, vec4(0.25));
       o = vec4(inE, outE, uTauY/apm, apm); }`,
+  astats: `uniform sampler2D uSad; uniform vec2 uSrcSize, uDst;
+    void main(){ vec2 q = (gl_FragCoord.xy / uDst) * uSrcSize; o = bil(uSad, q); }`,
   composite: `uniform sampler2D uVid, uG0, uO0, uAm, uEm, uSm2; uniform vec2 uSize, uS0, uSm;
     uniform float uMirror, uMode, uWipe, uSig, uD, uTauY, uAttOn, uFeatOn, uHold, uKs;
     vec3 hue(float h){ return clamp(abs(mod(h*6.0+vec3(0.0,4.0,2.0),6.0)-3.0)-1.0, 0.0, 1.0); }
@@ -222,6 +224,7 @@ export class OrganicsGL {
     const top = this.lv[this.L];
     this.R = [T(top.w, top.h), T(top.w, top.h)];
     this.statsT = T(this.statsW, this.statsH);
+    this.astatsT = T(this.statsW, this.statsH);
     this.ping = 0; this.rping = 0; this.sping = 0; this.first = true; this.clearAdapt = true;
   }
 
@@ -368,6 +371,18 @@ export class OrganicsGL {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.statsT, 0);
     gl.readPixels(0, 0, this.statsW, this.statsH, gl.RGBA, gl.FLOAT, this.statsBuf);
     return this.statsBuf;
+  }
+
+  // [our extension] per-channel adaptation state S at sample points (RGBA = 4 orientations)
+  adaptStats(level = 2) {
+    if (!this.last) return null;
+    const gl = this.gl, o = this.lv[Math.min(level, this.L - 1)];
+    this.pass('astats', this.astatsT, { uSrcSize: [o.w, o.h], uDst: [this.statsW, this.statsH] }, { uSad: o.Sad[this.sping] });
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.astatsT, 0);
+    const buf = new Float32Array(this.statsW * this.statsH * 4);
+    gl.readPixels(0, 0, this.statsW, this.statsH, gl.RGBA, gl.FLOAT, buf);
+    return buf;
   }
 
   // read back one output-level texture (for tests)

@@ -649,6 +649,82 @@ class EqView {
   }
 }
 
+// ---- [our extension] adaptation history + CRF-over-time view
+const adaptHist = []; // {t, db: Float32Array(NB)}
+let lastHistT = 0;
+meterListeners.add((m) => {
+  if (!state.adaptOn || !m.adaptDb) { if (adaptHist.length) adaptHist.length = 0; return; }
+  const t = performance.now() / 1000;
+  if (t - lastHistT < 0.25) return;
+  lastHistT = t;
+  adaptHist.push({ t, db: Float32Array.from(m.adaptDb) });
+  while (adaptHist.length && t - adaptHist[0].t > 60) adaptHist.shift();
+});
+
+class AdaptCrfView extends View {
+  constructor(opts = {}) {
+    super('CRF over time — selected band, probe alone (our extension)', opts.height || 340, 'click a band in the other views');
+    this.el.classList.add('ext-view');
+    this.el.append(h('div', { class: 'legend' },
+      h('span', {}, h('i', { style: `background:${css('--line2')}` }), 'unadapted (plain ORGaNICs)'),
+      h('span', {}, h('i', { style: `background:${css('--ext')}` }), 'now'),
+      h('span', {}, h('i', { style: `background:${css('--ext')};opacity:.35` }), '5–30 s ago'),
+      h('span', {}, h('i', { style: `background:${css('--a')}` }), 'live input level')));
+  }
+  curve(inDb, sigShiftDb) {
+    const s0 = Math.pow(10, state.sigmaDb / 20), d = state.depth;
+    const s2 = s0 * s0 * Math.pow(10, sigShiftDb / 10);
+    const E = Math.pow(10, inDb / 10);
+    return inDb + state.makeupDb + 20 * d * Math.log10(s0 / Math.sqrt(s2 + state.poolSelf * E));
+  }
+  draw() {
+    const g = this.g, W = this.W, H = this.H, m = lastMeters, j = selBand, ext = css('--ext');
+    const x0 = 40, w = W - 50, cTop = 8, cH = H * 0.6, sTop = cTop + cH + 30, sH = H - sTop - 18;
+    const X = (db) => x0 + ((db + 80) / 80) * w;
+    const Y = (db) => cTop + (1 - (db + 80) / 100) * cH;
+    g.clearRect(0, 0, W, H);
+    g.font = '10px JetBrains Mono, monospace'; g.lineWidth = 1;
+    g.strokeStyle = COL.line; g.fillStyle = COL.faint;
+    for (let db = -80; db <= 0; db += 20) { g.beginPath(); g.moveTo(X(db) + 0.5, cTop); g.lineTo(X(db) + 0.5, cTop + cH); g.stroke(); g.textAlign = 'center'; g.fillText(`${db}`, X(db), cTop + cH + 12); }
+    for (let db = -80; db <= 20; db += 20) { g.beginPath(); g.moveTo(x0, Y(db) + 0.5); g.lineTo(x0 + w, Y(db) + 0.5); g.stroke(); g.textAlign = 'right'; g.fillText(`${db}`, x0 - 4, Y(db) + 3); }
+    const plot = (shift, style, alpha, width, dash) => {
+      g.strokeStyle = style; g.globalAlpha = alpha; g.lineWidth = width; g.setLineDash(dash || []); g.beginPath();
+      for (let i = 0; i <= 160; i++) { const db = -80 + i * 0.5; const o = this.curve(db, shift); i ? g.lineTo(X(db), Y(o)) : g.moveTo(X(db), Y(o)); }
+      g.stroke(); g.globalAlpha = 1; g.setLineDash([]);
+    };
+    plot(0, COL.line2, 1, 1.5, [4, 4]);
+    const now = performance.now() / 1000;
+    if (state.adaptOn && adaptHist.length) {
+      for (const ago of [30, 25, 20, 15, 10, 5]) {
+        const e = adaptHist.find((x) => x.t >= now - ago);
+        if (!e || now - e.t < ago - 1) continue;
+        plot(e.db[j], ext, 0.12 + 0.35 * (1 - ago / 30), 1.2);
+      }
+    }
+    const cur = state.adaptOn && m && m.adaptDb ? m.adaptDb[j] : 0;
+    plot(cur, state.adaptOn ? ext : COL.y, 1, 2.2);
+    // knee markers: sigma0 and adapted sigma
+    const kn0 = state.sigmaDb, knA = state.sigmaDb + cur / 2; // sigma_eff (amplitude dB) = sigma0 + shift/2
+    g.fillStyle = COL.faint; g.textAlign = 'center'; g.fillText('σ₀', X(kn0), cTop + 10);
+    if (cur > 0.3) { g.strokeStyle = ext; g.globalAlpha = 0.6; g.beginPath(); g.moveTo(X(knA), cTop + 14); g.lineTo(X(knA), cTop + cH); g.stroke(); g.globalAlpha = 1; g.fillStyle = ext; g.fillText('σ_adapted', X(knA), cTop + 10); }
+    if (m) { const li = m.inDb[j]; if (li > -80) { g.fillStyle = COL.a; g.beginPath(); g.arc(X(li), Y(this.curve(li, cur)), 4, 0, Math.PI * 2); g.fill(); } }
+    g.fillStyle = COL.faint; g.textAlign = 'left'; g.fillText('out dB', x0 + 4, cTop + 10);
+    g.textAlign = 'right'; g.fillText('probe level in band, dB', x0 + w, cTop + cH - 4);
+    // time strip: sigma shift over last 60 s
+    g.fillStyle = COL.faint; g.textAlign = 'left'; g.fillText('σ shift (dB), last 60 s', x0 + 4, sTop - 6);
+    const maxDb = 24, TX = (t) => x0 + (1 - (now - t) / 60) * w, TY = (v) => sTop + sH - Math.min(1, v / maxDb) * sH;
+    g.strokeStyle = COL.line; g.strokeRect(x0 + 0.5, sTop + 0.5, w - 1, sH - 1);
+    for (const v of [10, 20]) { g.beginPath(); g.moveTo(x0, TY(v) + 0.5); g.lineTo(x0 + w, TY(v) + 0.5); g.stroke(); g.textAlign = 'right'; g.fillText(`+${v}`, x0 - 4, TY(v) + 3); }
+    for (const ago of [60, 45, 30, 15, 0]) { g.textAlign = 'center'; g.fillText(ago ? `−${ago}s` : 'now', TX(now - ago), sTop + sH + 12); }
+    if (state.adaptOn && adaptHist.length > 1) {
+      g.strokeStyle = ext; g.lineWidth = 1.8; g.beginPath();
+      adaptHist.forEach((e, i) => { i ? g.lineTo(TX(e.t), TY(e.db[j])) : g.moveTo(TX(e.t), TY(e.db[j])); });
+      g.stroke();
+    } else { g.fillStyle = COL.dim; g.textAlign = 'center'; g.fillText(state.adaptOn ? 'collecting…' : 'adaptation loop off — CRF stays put (plain ORGaNICs)', x0 + w / 2, sTop + sH / 2 + 3); }
+    this.sub.textContent = `band ${j + 1} · ${fmtHz(bandHz[j])} · σ shift +${cur.toFixed(1)} dB`;
+  }
+}
+
 class AdaptView extends View {
   constructor(opts = {}) {
     super('Adaptation state — our extension, not ORGaNICs', opts.height || 330, '');
@@ -702,6 +778,7 @@ function makeView(kind, opts) {
     case 'pool': return new PoolView(opts);
     case 'eq': return new EqView(opts);
     case 'adapt': return new AdaptView(opts);
+    case 'adaptcrf': return new AdaptCrfView(opts);
   }
 }
 
@@ -784,11 +861,12 @@ const STEPS = [
     t: 'Adaptation', k: 'our extension', ext: true,
     lede: `<p class="extnote"><b>Not part of ORGaNICs.</b> Steps 1–6 are the published circuit, where σ and W are fixed and the only memory of past input is a’s time constant τₐ. So ORGaNICs recalibrates within tens of milliseconds and forgets just as fast. This step adds a slow outer loop that <em>we</em> designed on top of it. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger &amp; Landy 2016; Aschner et al. 2018), but the rules and parameters are ours.</p>
       <p><em>σ plasticity:</em> each band’s σ² drifts up toward its long-run pooled energy (time constant τ_s). The knee moves to where the material lives, and because the readout keeps the original σ, a probe heard just after a loud passage comes out quieter: an aftereffect that outlasts the adaptor. <em>Pool reweighting:</em> bands that are habitually active together come to suppress each other more (τ_w). That decorrelates them and evens out their levels.</p>
-      <p>Turn it on, let the demo’s loud section play, and listen to the breakdown: it now sits lower and recovers over seconds. The heatmap shows which band pairs have learned to suppress each other.</p>`,
+      <p>Turn it on, let the demo’s loud section play, and listen to the breakdown: it now sits lower and recovers over seconds. The heatmap shows which band pairs have learned to suppress each other.</p>
+      <p>The CRF panel follows the selected band. The dashed curve is plain ORGaNICs. The lime curve is the current adapted CRF for a probe heard on its own, with faded copies from 5–30 s ago, and the strip below tracks the σ shift. Adaptation slides the curve rightward (contrast gain), and it slides back as the shift decays. It shows the σ-plasticity part; the pool reweighting only matters when other bands are active, so it lives in the heatmap.</p>`,
     analogy: `<b>Plain ORGaNICs is an LA-2A:</b> it responds to what is coming in and forgets within a release time. With this loop it behaves more like a learning dynamic EQ: it learns over many seconds which bands crowd each other and keeps correcting after the material changes.`,
     controls: () => [makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'), makeCtl('tauW'),
       h('button', { class: 'bigbtn', type: 'button', onclick: resetAdapt }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Clear the learned σ shifts and ΔW, as if the circuit had just woken up.'))],
-    views: ['adapt', 'bands', 'spectro'],
+    views: ['adaptcrf', 'adapt', 'bands'],
   },
   {
     t: 'Render', k: 'mix and export',
@@ -851,7 +929,7 @@ function buildWorkshop() {
     h('button', { class: 'bigbtn', type: 'button', onclick: () => { state = { ...DEFAULTS }; syncAll(); sendParams(); } }, h('b', {}, 'Reset all'), h('span', {}, 'Double-click any slider to reset just that one.')),
   );
   const v = (k, cls) => { const e = makeView(k).el; if (cls) e.classList.add(cls); return e; };
-  const grid = h('div', { class: 'ws-views' }, v('bands', 'wide'), v('spectro', 'wide'), v('transfer'), v('tau'), v('pool'), v('eq'), v('adapt', 'wide'));
+  const grid = h('div', { class: 'ws-views' }, v('bands', 'wide'), v('spectro', 'wide'), v('transfer'), v('tau'), v('pool'), v('eq'), v('adaptcrf'), v('adapt'));
   ws.append(controls, grid);
 }
 

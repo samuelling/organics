@@ -186,7 +186,7 @@ function loop(t) {
   const P = params();
   glp.step(dt, P);
   glp.draw(P, rt.mode);
-  if (++frameN % 8 === 0) { lastStats = glp.stats(2); plotsDirty = true; }
+  if (++frameN % 8 === 0) { lastStats = glp.stats(2); if (state.adaptOn) pushAdapt(glp.adaptStats(2)); else adaptHist.length = 0; plotsDirty = true; }
   if (frameN % 15 === 0) $('#stageInfo').textContent = `${W0}×${H0} · 5 octaves × 4 orientations · ${Math.round(1 / dt)} fps`;
   drawPlots();
 }
@@ -328,6 +328,80 @@ class Plot {
     g.fillStyle = col.faint; g.textAlign = 'right'; g.fillText('local band contrast (RMS)', x0 + w, H - 20);
   }
 }
+// ---- [our extension] adaptation CRF over time
+const adaptHist = []; // {t, a: shift dB adapted ori, o: shift dB orthogonal, ch, x, y}
+let lastAdaptT = 0;
+function pushAdapt(buf) {
+  const t = performance.now() / 1000;
+  if (!buf || t - lastAdaptT < 0.25) return;
+  lastAdaptT = t;
+  const s2 = Math.pow(10, state.sigmaDb / 10), ks = state.adaptSigma;
+  let best = -1, bi = 0, bc = 0;
+  for (let i = 0; i < buf.length; i += 4) for (let c = 0; c < 4; c++) if (buf[i + c] > best) { best = buf[i + c]; bi = i; bc = c; }
+  const sh = (v) => 10 * Math.log10(1 + ks * Math.max(0, v) / s2);
+  const n = bi / 4, W = 48;
+  adaptHist.push({ t, a: sh(buf[bi + bc]), o: sh(buf[bi + ((bc + 2) % 4)]), ch: bc, x: (n % W) / W, y: Math.floor(n / W) / 27 });
+  while (adaptHist.length && t - adaptHist[0].t > 60) adaptHist.shift();
+}
+class AdaptCrfPlot extends Plot {
+  constructor() {
+    super('CRF over time — most-adapted spot in the frame (our extension)', 'adaptcrf', 340);
+    this.el.classList.add('ext-view');
+    this.el.append(h('div', { class: 'legend' },
+      h('span', {}, h('i', { style: `background:${css('--line2')}` }), 'unadapted (plain ORGaNICs)'),
+      h('span', {}, h('i', { style: `background:${css('--ext')}` }), 'adapted orientation, now'),
+      h('span', {}, h('i', { style: `background:${css('--ext')};opacity:.35` }), '5–30 s ago'),
+      h('span', {}, h('i', { style: `background:${css('--y')}` }), 'orthogonal orientation, now')));
+  }
+  draw() {
+    const [W, H] = this.size(), g = this.g, ext = css('--ext'), col = { line: css('--line'), line2: css('--line2'), faint: css('--faint'), y: css('--y'), dim: css('--dim') };
+    const x0 = 46, w = W - 56, cTop = 8, cH = H * 0.6, sTop = cTop + cH + 30, sH = H - sTop - 18;
+    const X = (c) => x0 + ((Math.log10(Math.max(c, 1e-4)) + 3) / 3) * w;
+    const Y = (c) => cTop + (1 - (Math.log10(Math.max(c, 1e-4)) + 3) / 3.6) * cH;
+    const s0 = Math.pow(10, state.sigmaDb / 20), d = state.depth, mk = Math.pow(10, state.makeupDb / 20);
+    const poolSelf = state.wSelf + state.wSur * (state.kIso + (1 - state.kIso) / 4);
+    const crf = (c, shiftDb) => mk * c * Math.pow(s0 / Math.sqrt(s0 * s0 * Math.pow(10, shiftDb / 10) + poolSelf * c * c), d);
+    g.clearRect(0, 0, W, H); g.font = '10px JetBrains Mono, monospace'; g.lineWidth = 1; g.strokeStyle = col.line; g.fillStyle = col.faint;
+    for (const c of [0.001, 0.01, 0.1, 1]) {
+      g.beginPath(); g.moveTo(X(c) + 0.5, cTop); g.lineTo(X(c) + 0.5, cTop + cH); g.stroke(); g.textAlign = 'center'; g.fillText(`${c * 100}%`, X(c), cTop + cH + 12);
+      g.beginPath(); g.moveTo(x0, Y(c) + 0.5); g.lineTo(x0 + w, Y(c) + 0.5); g.stroke(); g.textAlign = 'right'; g.fillText(`${c * 100}%`, x0 - 4, Y(c) + 3);
+    }
+    const plot = (shift, style, alpha, width, dash) => {
+      g.strokeStyle = style; g.globalAlpha = alpha; g.lineWidth = width; g.setLineDash(dash || []); g.beginPath();
+      for (let i = 0; i <= 150; i++) { const c = Math.pow(10, -3 + i * 0.02); const o = crf(c, shift); i ? g.lineTo(X(c), Y(o)) : g.moveTo(X(c), Y(o)); }
+      g.stroke(); g.globalAlpha = 1; g.setLineDash([]);
+    };
+    plot(0, col.line2, 1, 1.5, [4, 4]);
+    const now = performance.now() / 1000, last = adaptHist[adaptHist.length - 1];
+    if (state.adaptOn && last) {
+      for (const ago of [30, 25, 20, 15, 10, 5]) {
+        const e = adaptHist.find((x) => x.t >= now - ago); if (!e || now - e.t < ago - 1) continue;
+        plot(e.a, ext, 0.12 + 0.35 * (1 - ago / 30), 1.2);
+      }
+      plot(last.o, col.y, 0.9, 1.8);
+      plot(last.a, ext, 1, 2.2);
+      const knA = s0 * Math.pow(10, last.a / 20);
+      g.strokeStyle = ext; g.globalAlpha = 0.6; g.beginPath(); g.moveTo(X(knA), cTop + 14); g.lineTo(X(knA), cTop + cH); g.stroke(); g.globalAlpha = 1;
+      g.fillStyle = ext; g.textAlign = 'center'; g.fillText('σ_adapted', X(knA), cTop + 10);
+    }
+    g.fillStyle = col.faint; g.textAlign = 'center'; g.fillText('σ₀', X(s0), cTop + 10);
+    g.textAlign = 'right'; g.fillText('probe grating contrast', x0 + w, cTop + cH - 4);
+    // time strip
+    g.textAlign = 'left'; g.fillText('σ shift (dB), last 60 s', x0 + 4, sTop - 6);
+    const TX = (t) => x0 + (1 - (now - t) / 60) * w, TY = (v) => sTop + sH - Math.min(1, v / 24) * sH;
+    g.strokeStyle = col.line; g.strokeRect(x0 + 0.5, sTop + 0.5, w - 1, sH - 1);
+    for (const v of [10, 20]) { g.beginPath(); g.moveTo(x0, TY(v) + 0.5); g.lineTo(x0 + w, TY(v) + 0.5); g.stroke(); g.textAlign = 'right'; g.fillText(`+${v}`, x0 - 4, TY(v) + 3); }
+    for (const ago of [60, 45, 30, 15, 0]) { g.textAlign = 'center'; g.fillText(ago ? `−${ago}s` : 'now', TX(now - ago), sTop + sH + 12); }
+    if (state.adaptOn && adaptHist.length > 1) {
+      for (const [key, stroke] of [['o', col.y], ['a', ext]]) {
+        g.strokeStyle = stroke; g.lineWidth = 1.8; g.beginPath();
+        adaptHist.forEach((e, i) => { i ? g.lineTo(TX(e.t), TY(e[key])) : g.moveTo(TX(e.t), TY(e[key])); }); g.stroke();
+      }
+    } else { g.fillStyle = col.dim; g.textAlign = 'center'; g.fillText(state.adaptOn ? 'collecting…' : 'adaptation loop off — CRF stays put (plain ORGaNICs)', x0 + w / 2, sTop + sH / 2 + 3); }
+    this.sub.textContent = last && state.adaptOn ? `spot (${Math.round(last.x * 100)}%, ${Math.round((1 - last.y) * 100)}%) · adapted ${ORI[last.ch]} +${last.a.toFixed(1)} dB · orthogonal ${ORI[(last.ch + 2) % 4]} +${last.o.toFixed(1)} dB` : '';
+  }
+}
+
 class EqView {
   constructor() {
     this.el = h('div', { class: 'view eq', html: `
@@ -408,12 +482,13 @@ const STEPS = [
   { t: 'Adaptation', k: 'our extension', ext: true, mode: 'wipe',
     lede: `<p class="extnote"><b>Not part of ORGaNICs.</b> Steps 1–6 are the published circuit, where σ and W are fixed and the only memory of past input is a’s time constant τₐ. So ORGaNICs recalibrates to the current contrast within tens of milliseconds and keeps no aftereffect. This step adds a slow outer loop that <em>we</em> designed on top of it. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger &amp; Landy 2016; Aschner et al. 2018), but the rules and parameters are ours.</p>
       <p><em>σ plasticity:</em> each pixel × octave × orientation channel raises its own σ² toward its long-run energy (τ_s). Because the readout keeps the original σ, an adapted channel responds less to a later test: the aftereffect is local, scale-specific and orientation-specific. <em>Cross-orientation reweighting:</em> orientations that are active together at a location come to suppress each other more.</p>
-      <p>Run the adapt → test protocol with the loop on. A 45° adaptor fills the left half for 10 s, then a 20% test fills both halves. On the same-orientation test the left half comes out visibly weaker. On the orthogonal test it barely differs. With the loop off, the two halves match: that is plain ORGaNICs.</p>`,
+      <p>Run the adapt → test protocol with the loop on. A 45° adaptor fills the left half for 10 s, then a 20% test fills both halves. On the same-orientation test the left half comes out visibly weaker. On the orthogonal test it barely differs. With the loop off, the two halves match: that is plain ORGaNICs.</p>
+      <p>The CRF panel tracks the most-adapted spot in the frame. The dashed curve is plain ORGaNICs. Lime is the adapted orientation’s CRF now, with faded copies from 5–30 s ago. Teal is the orthogonal orientation at the same spot. During the adaptor the lime curve slides rightward (contrast gain) while teal barely moves; the strip below shows both σ shifts rising and decaying over time.</p>`,
     analogy: `<b>The circuit alone</b> is like an auto-exposure that only ever looks at the current frame. With this loop it carries a slowly fading, orientation-tuned memory of what it has been looking at, much like a contrast-adaptation aftereffect.`,
     controls: () => [makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'),
       h('button', { class: 'bigbtn', type: 'button', onclick: () => chooseSource('demo', 'adapt') }, h('b', {}, 'Run adapt → test protocol'), h('span', {}, '16 s cycle; alternates same- and orthogonal-orientation tests.')),
       h('button', { class: 'bigbtn', type: 'button', onclick: () => { glp && glp.resetAdapt(); status('Adaptation state cleared.'); } }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Clear the learned σ shifts.'))],
-    views: ['eq'] },
+    views: ['adaptcrf', 'eq'] },
   { t: 'Record', k: 'mix and capture', mode: 'output',
     lede: `<p>Choose what to capture with the view chips under the picture (output, a wipe, or any of the maps), then record. The recording is the canvas exactly as shown.</p>
       <p>Everything runs on the GPU at up to 960 px. The pyramid reconstructs the input exactly when the circuit is bypassed.</p>`,
@@ -434,6 +509,7 @@ function makePlot(k) {
   if (k === 'crf') return new Plot('Local contrast response — one grating in its own pool', 'crf').el;
   if (k === 'tau') return new Plot('Integration time τ_y / a⁺ vs local contrast', 'tau').el;
   if (k === 'eq') return new EqView().el;
+  if (k === 'adaptcrf') return new AdaptCrfPlot().el;
 }
 function showStep(i) {
   stepIdx = Math.max(0, Math.min(STEPS.length - 1, i)); visited.add(stepIdx);
@@ -471,7 +547,7 @@ function buildWorkshop() {
     grp('Output'), makeCtl('mix'), makeCtl('mirror'),
     h('button', { class: 'bigbtn', type: 'button', onclick: () => { state = { ...DEFAULTS }; syncAll(); changed(); } }, h('b', {}, 'Reset all'), h('span', {}, 'Double-click any slider to reset just that one.')));
   wsGrid = h('div', { class: 'ws-views' });
-  wsGrid.append(makePlot('crf'), makePlot('tau'), makePlot('eq'));
+  wsGrid.append(makePlot('crf'), makePlot('tau'), makePlot('eq'), makePlot('adaptcrf'));
   $('#workshop').append(controls, wsGrid);
 }
 function setView(which) {
