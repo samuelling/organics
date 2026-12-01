@@ -25,16 +25,30 @@
  * ---------------------------------------------------------------------------
  * ADAPTATION — OUR EXTENSION, NOT PART OF ORGaNICs.
  * ORGaNICs has fixed sigma and W; its only memory of input statistics is a's
- * time constant tau_a. We add a slow outer loop (off by default):
- *   sigma plasticity:  tau_s dS_j/dt = -S_j + P_j        (P_j = pooled energy W(|y|^2 a))
- *                      sigma_j^2 = sigma0^2 + k_s S_j     (used in the a equation only;
- *                      the readout keeps sigma0, so adaptation shows as reduced output)
- *   W reweighting:     tau_w dDW_jk/dt = -DW_jk + k_w <E^_j E^_k>,  j != k
- *                      E^_j(t) = E_j(t) / M,  E_j = the band's own |y|^2 a this frame,
- *                      M = running (tau_w) average of the peak band energy max_j E_j(t).
- *                      The product is formed every frame and THEN averaged, so bands that
- *                      are merely both busy at different moments learn nothing; only bands
- *                      that are active at the same time come to suppress each other more.
+ * time constant tau_a. We add a slow homeostatic outer loop (off by default):
+ *
+ *   Homeostatic error per band j:  e_j = p * ln((Rbar_j + eps)/(R* + eps))
+ *     p = Rpop/(Rpop + eps) pauses the error when the whole population is silent
+ *   Two effectors, both leaking back to baseline (lambda):
+ *     contrast gain:  u_j = ln(sigma_j^2/sigma0^2),  tau_h du_j/dt =  k_s e_j - lambda u_j
+ *     input gain:     v_j = ln(b_j^2) (synaptic scaling), tau_h dv_j/dt = -k_b e_j - lambda v_j
+ *     sigma alone cannot move a response that is set by suppression from loud neighbours,
+ *     so the input gain does most of the equalizing; sigma shapes the CRF (c50 shift).
+ *     Rbar_j = running mean (tau_h/2) of the band's principal-cell response |y|^2
+ *     R*     = setpoint: population geometric mean of Rbar, itself drifting slowly (4 tau_h)
+ *              -> relative to the population (so it never chases itself) AND slowly re-learned
+ *     lambda = leak back toward sigma0 (sets memory vs recovery)
+ *     Over-driven bands raise sigma (desensitize); under-driven bands lower it (sensitize,
+ *     down to a limit). sigma_j^2 = sigma0^2 e^{u_j} enters the a equation only; the readout
+ *     keeps sigma0, so the shift shows up as an aftereffect.
+ *
+ *   Pool reweighting, j != k:
+ *     DW_jk = max(-W_jk, k_w (<E^_j E^_k> - alpha <E^_j><E^_k>))
+ *     E^_j(t) = E_j(t)/(M + 10 sigma0^2), E_j = band's own |y|^2 a, M = running peak energy.
+ *     Averages are tau_w running means (they also provide the decay back to baseline).
+ *     alpha = 1: covariance target (decorrelation; only co-FLUCTUATING bands learn, and
+ *                anti-correlated ones end up suppressing each other less than baseline)
+ *     alpha = 0: co-activation target (anything active at the same time learns)
  * Inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger & Landy 2016;
  * Aschner et al. 2018), but the rules and parameters here are ours.
  * ---------------------------------------------------------------------------
@@ -163,8 +177,14 @@ class OrganicsCore {
     this.eBand = new Float64Array(nB);
     this.W = new Float64Array(nB * nB);
     // [our extension] adaptation state
-    this.S = new Float64Array(nB);          // slow pooled energy
+    this.U = new Float64Array(nB);          // ln(sigma_j^2/sigma0^2)
+    this.V = new Float64Array(nB);          // ln(b_j^2), homeostatic input gain
+    this.bAd = new Float64Array(this.nBins).fill(1); // per-bin input-gain multiplier
+    this.Rbar = new Float64Array(nB);       // running mean principal-cell response
+    this.Rstar = -1;                        // homeostatic setpoint (population, slow)
     this.Eh = new Float64Array(nB);         // per-frame scaled band activity
+    this.mE = new Float64Array(nB);         // running mean of Eh
+    this.Pjk = new Float64Array(nB * nB);   // running mean of Eh_j Eh_k
     this.M = 0;                             // running peak band energy
     this.dW = new Float64Array(nB * nB);    // adaptive reweighting of W
     this.poolE = new Float64Array(nB);      // last pooled energy (drive - sigma^2)
@@ -204,10 +224,14 @@ class OrganicsCore {
       holdDecay: 8,       // s, memory time constant while holding
       // [our extension — not ORGaNICs] slow adaptation loop
       adaptOn: false,
-      adaptSigma: 1,      // k_s
-      tauSigma: 8,        // s
-      adaptW: 1,          // k_w
-      tauW: 15,           // s
+      homeoK: 1,          // k_s  (sigma / contrast-gain effector)
+      homeoB: 1,          // k_b  (input-gain / synaptic-scaling effector)
+      tauH: 6,            // s
+      leak: 1,            // lambda
+      sensDb: 9,          // max sensitization (dB of sigma^2 below sigma0^2)
+      adaptW: 2,          // k_w
+      tauW: 10,           // s
+      covAlpha: 1,        // 1 = covariance target, 0 = co-activation target
       makeupDb: 0,
       mix: 1,
       bypass: false,
@@ -217,7 +241,7 @@ class OrganicsCore {
     this.setParams({});
   }
 
-  resetAdapt() { this.S.fill(0); this.dW.fill(0); this.M = 0; }
+  resetAdapt() { this.U.fill(0); this.V.fill(0); this.bAd.fill(1); this.Rbar.fill(0); this.Rstar = -1; this.mE.fill(0); this.Pjk.fill(0); this.dW.fill(0); this.M = 0; }
 
   reset() {
     const s = Math.pow(10, this.params.sigmaDb / 20);
@@ -335,7 +359,10 @@ class OrganicsCore {
     const lamHold = tauY / Math.max(0.05, P.holdDecay); // leak giving tau = holdDecay
     const eA = 1 - Math.exp(-dt / tauA);
     const a = this.a, aPB = this.aPlusBand, eB = this.eBand, W = this.W;
-    const lo = this.binLo, T = this.binT, b = this.bBin, aPi = this.aPlusBin;
+    const lo = this.binLo, T = this.binT, aPi = this.aPlusBin;
+    // input gate: attention field x [our extension] homeostatic input gain
+    let b = this.bBin;
+    if (P.adaptOn) { const bb = this.bEff || (this.bEff = new Float64Array(nb)); for (let i = 0; i < nb; i++) bb[i] = this.bBin[i] * this.bAd[i]; b = bb; }
     const s2 = sigma * sigma;
 
     // oscillatory recurrent weight W_r: per-bin rotation, 1/S of the per-frame phase advance
@@ -378,7 +405,7 @@ class OrganicsCore {
         const adapt = P.adaptOn, dW = this.dW, sig2 = this.sig2;
         for (let j = 0; j < nB; j++) {
           // sigma^2 is sigma0^2 unless our adaptation extension is on
-          sig2[j] = adapt ? s2 + P.adaptSigma * this.S[j] : s2;
+          sig2[j] = adapt ? s2 * Math.exp(this.U[j]) : s2;
           let pool = 0;
           const row = j * nB;
           for (let q = 0; q < nB; q++) {
@@ -396,27 +423,45 @@ class OrganicsCore {
 
     // ---- [our extension — not ORGaNICs] slow adaptation of sigma and W
     {
-      const dtF = H / this.fs, S = this.S, dW = this.dW;
-      if (!P.adaptOn) { if (S[0] || dW[1]) this.resetAdapt(); }
+      const dtF = H / this.fs, dW = this.dW;
+      if (!P.adaptOn) { if (this.Rstar >= 0 || dW[1]) this.resetAdapt(); }
       else if (h < 1) {
-        const kS = (1 - Math.exp(-dtF / Math.max(0.5, P.tauSigma))) * (1 - h);
-        const kW = (1 - Math.exp(-dtF / Math.max(0.5, P.tauW))) * (1 - h);
-        const Eh = this.Eh; let eMax = 0;
+        const g = 1 - h, U = this.U, Rbar = this.Rbar, eps = 1e-3;
+        // --- homeostatic sigma
+        const tauH = Math.max(0.5, P.tauH);
+        const kR = (1 - Math.exp(-dtF / Math.max(0.25, tauH / 2))) * g;
+        let lg = 0, ar = 0;
+        for (let j = 0; j < nB; j++) { Rbar[j] += (eB[j] - Rbar[j]) * kR; lg += Math.log(Rbar[j] + eps); ar += Rbar[j]; }
+        const pop = (ar / nB) / (ar / nB + eps);   // ~0 when everything is silent
+        const geo = Math.exp(lg / nB) - eps;
+        if (this.Rstar < 0) this.Rstar = Math.max(geo, 0);
+        else this.Rstar += (geo - this.Rstar) * (1 - Math.exp(-dtF / (4 * tauH))) * g;
+        const uMin = -P.sensDb * Math.LN10 / 10, uMax = 30 * Math.LN10 / 10;
+        const vLim = 12 * Math.LN10 / 10, V = this.V;
+        const kU = dtF / tauH * g;
         for (let j = 0; j < nB; j++) {
-          S[j] += (this.poolE[j] - S[j]) * kS;
-          Eh[j] = eB[j] * (a[j] > 0 ? a[j] : 0);
-          if (Eh[j] > eMax) eMax = Eh[j];
+          const e = pop * Math.log((Rbar[j] + eps) / (this.Rstar + eps));
+          U[j] += kU * (P.homeoK * e - P.leak * U[j]);
+          U[j] = Math.min(uMax, Math.max(uMin, U[j]));
+          V[j] += kU * (-P.homeoB * e - P.leak * V[j]);
+          V[j] = Math.min(vLim, Math.max(-vLim, V[j]));
         }
+        for (let i = 0; i < nb; i++) { const l = lo[i], t = T[i]; this.bAd[i] = Math.exp(0.5 * (V[l] * (1 - t) + V[l + 1] * t)); }
+        // --- pool reweighting: covariance (alpha=1) or co-activation (alpha=0) target
+        const kW = (1 - Math.exp(-dtF / Math.max(0.5, P.tauW))) * g;
+        const Eh = this.Eh, mE = this.mE, Pjk = this.Pjk; let eMax = 0;
+        for (let j = 0; j < nB; j++) { Eh[j] = eB[j] * (a[j] > 0 ? a[j] : 0); if (Eh[j] > eMax) eMax = Eh[j]; }
         this.M += (eMax - this.M) * kW;
         const scale = 1 / (this.M + 10 * s2);   // floor keeps silence from looking "co-active"
-        for (let j = 0; j < nB; j++) Eh[j] = Math.min(4, Eh[j] * scale);
+        for (let j = 0; j < nB; j++) { Eh[j] = Math.min(4, Eh[j] * scale); mE[j] += (Eh[j] - mE[j]) * kW; }
         for (let j = 0; j < nB; j++) {
           const ej = Eh[j];
           for (let q = 0; q < nB; q++) {
             if (q === j) continue;
             const idx = j * nB + q;
-            // average of the product (co-activation), not product of averages
-            dW[idx] += (P.adaptW * ej * Eh[q] - dW[idx]) * kW;
+            Pjk[idx] += (ej * Eh[q] - Pjk[idx]) * kW;             // average of the product
+            const target = Pjk[idx] - P.covAlpha * mE[j] * mE[q];
+            dW[idx] = Math.max(-W[idx], P.adaptW * target);
           }
         }
       }
@@ -490,6 +535,7 @@ class OrganicsCore {
       inDb: new Float32Array(nB), outDb: new Float32Array(nB), grDb: new Float32Array(nB),
       tauMs: new Float32Array(nB), aPlus: new Float32Array(nB),
       adaptDb: new Float32Array(nB), dW: this.params.adaptOn ? Float32Array.from(this.dW) : null,
+      homeoErrDb: new Float32Array(nB), gainDb: new Float32Array(nB),
       inTot: 10 * Math.log10(this.mInTot / Math.max(1, this.meterFrames) + 1e-12),
       outTot: 10 * Math.log10(this.mOutTot / Math.max(1, this.meterFrames) + 1e-12),
       hold: this.h,
@@ -501,7 +547,9 @@ class OrganicsCore {
       out.grDb[j] = 20 * d * Math.log10(sigma / ap);
       out.tauMs[j] = 1000 * tauY / ap;
       out.aPlus[j] = ap;
-      out.adaptDb[j] = this.params.adaptOn ? 10 * Math.log10(1 + this.params.adaptSigma * this.S[j] / (sigma * sigma)) : 0;
+      out.adaptDb[j] = this.params.adaptOn ? 10 * this.U[j] / Math.LN10 : 0;
+      out.gainDb[j] = this.params.adaptOn ? 10 * this.V[j] / Math.LN10 : 0;
+      out.homeoErrDb[j] = this.params.adaptOn && this.Rstar >= 0 ? 10 * Math.log10((this.Rbar[j] + 1e-3) / (this.Rstar + 1e-3)) : 0;
       this.mInBand[j] = 0; this.mOutBand[j] = 0;
     }
     this.mInTot = 0; this.mOutTot = 0; this.meterFrames = 0;

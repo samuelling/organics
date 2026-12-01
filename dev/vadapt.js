@@ -10,7 +10,7 @@ const { chromium } = require('playwright');
   for (const on of [false, true]) {
     const p = await b.newPage({ viewport: { width: 1000, height: 800 } });
     await p.goto('http://localhost:8766/video.html'); await p.waitForTimeout(400);
-    await p.evaluate((on) => { const s = window.__organicsVideo.state(); s.adaptOn = on; s.tauSigma = 0.8; s.adaptSigma = 2; }, on);
+    await p.evaluate((on) => { const s = window.__organicsVideo.state(); s.adaptOn = on; s.tauH = 0.8; }, on);
     await p.evaluate(() => window.__organicsVideo.chooseSource('demo', 'adapt'));
     const t0 = Date.now(); const at = async (sec) => { const w = sec*1000 - (Date.now()-t0); if (w > 0) await p.waitForTimeout(w); };
     await at(11.8); const same = await meas(p);

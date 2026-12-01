@@ -23,7 +23,7 @@ const DEFAULTS = {
   attOn: false, attC: [0.5, 0.5], attW: 0.15, attDb: 12, featOn: false, featOri: 0, featDb: 12,
   holdDecay: 6, readout: 0, mirror: true,
   // our extension (not ORGaNICs): slow adaptation of sigma and the cross-orientation pool
-  adaptOn: false, adaptSigma: 2, tauSigma: 4, adaptW: 1, tauW: 6,
+  adaptOn: false, homeoK: 1, homeoB: 1, tauH: 4, leak: 1, sensDb: 6, adaptW: 2, tauW: 6, covAlpha: 1,
 };
 const STORE = 'organics.video.v1';
 let state = { ...DEFAULTS };
@@ -72,9 +72,18 @@ const SCHEMA = {
     hint: '0 = steady-state relation bz/a⁺ (crisp); 1 = the principal cells themselves, with their contrast-dependent lag.' },
   mirror: { label: 'Mirror (selfie view)', toggle: true },
   adaptOn: { label: 'Adaptation loop on (our extension)', toggle: true, cls: 'ext' },
-  adaptSigma: { label: 'σ plasticity k_s', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
-    hint: 'How far each channel’s σ² is pushed up by its own long-run energy (orientation-, scale- and place-specific).' },
-  tauSigma: { label: 'σ adaptation time τ_s', min: 0.3, max: 60, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s` },
+  homeoB: { label: 'Input-gain scaling k_b', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
+    hint: 'Synaptic scaling: over-driven channels turn their input gain down, under-driven ones up.' },
+  homeoK: { label: 'σ (contrast-gain) shift k_s', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
+    hint: 'Over-driven channels raise σ (CRF slides right); under-driven ones lower it (sensitize).' },
+  tauH: { label: 'Homeostatic time τ_h', min: 0.3, max: 60, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s`,
+    hint: 'How fast σ and gain chase the setpoint; the setpoint (whole-octave mean response) drifts 4× slower.' },
+  leak: { label: 'Leak back to baseline λ', min: 0.05, max: 3, log: true, cls: 'ext', fmt: (v) => v.toFixed(2),
+    hint: 'Small λ = fuller equalization and longer aftereffects; large λ = quick recovery.' },
+  sensDb: { label: 'Sensitization limit', min: 0, max: 24, step: 0.5, cls: 'ext', fmt: (v) => `−${v.toFixed(1)} dB`,
+    hint: 'How far an under-driven channel (e.g. a blank region) may lower its σ. Raises noise in flat areas.' },
+  covAlpha: { label: 'Reweighting target', min: 0, max: 1, step: 0.01, cls: 'ext', fmt: (v) => (v > 0.98 ? 'covariance' : v < 0.02 ? 'co-activation' : `${Math.round(v * 100)}% covariance`),
+    hint: 'Covariance: only orientations that fluctuate together learn. Co-activation: anything present at the same time learns (a static plaid does).' },
   tauW: { label: 'Reweighting time τ_w', min: 0.3, max: 60, log: true, cls: 'ext', fmt: (v) => `${v.toFixed(v < 10 ? 1 : 0)} s` },
   adaptW: { label: 'Cross-orientation reweighting k_w', min: 0, max: 3, step: 0.01, cls: 'ext', fmt: (v) => v.toFixed(2),
     hint: 'Orientations that are active at the same time and place come to suppress each other more (averaged product, so merely alternating ones don’t).' },
@@ -256,7 +265,7 @@ const MODE_LEGEND = {
   output: '', input: '', wipe: 'left: input · right: output — drag to move',
   gain: 'amber = gain reduction, 0 → −24 dB',
   time: 'bright = fast (short τ_y/a⁺), dark = slow',
-  adapt: '<span style="color:var(--ext)">lime = σ raised by adaptation, 0 → +20 dB · our extension, not ORGaNICs</span>',
+  adapt: '<span style="color:var(--ext)">lime = σ raised (desensitized)</span> · <span style="color:#739eff">blue = σ lowered (sensitized)</span> · ±12 dB · our extension, not ORGaNICs',
   orient: '<span style="color:#5fd3c4">|</span> <span style="color:#8000ff">\\</span> <span style="color:#ff3b3b">—</span> <span style="color:#a0ff00">/</span> · brightness = energy',
 };
 function paintModes() {
@@ -330,76 +339,79 @@ class Plot {
   }
 }
 // ---- [our extension] adaptation CRF over time
-const adaptHist = []; // {t, a: shift dB adapted ori, o: shift dB orthogonal, ch, x, y}
+const adaptHist = []; // {t, ua, va, uo, vo (dB), ch, x, y}
 let lastAdaptT = 0;
-function pushAdapt(buf) {
+const toDb = (x) => (10 * x) / Math.LN10;
+function pushAdapt(st) {
   const t = performance.now() / 1000;
-  if (!buf || t - lastAdaptT < 0.25) return;
+  if (!st || t - lastAdaptT < 0.25) return;
   lastAdaptT = t;
-  const s2 = Math.pow(10, state.sigmaDb / 10), ks = state.adaptSigma;
-  let best = -1, bi = 0, bc = 0;
-  for (let i = 0; i < buf.length; i += 4) for (let c = 0; c < 4; c++) if (buf[i + c] > best) { best = buf[i + c]; bi = i; bc = c; }
-  const sh = (v) => 10 * Math.log10(1 + ks * Math.max(0, v) / s2);
-  const n = bi / 4, W = 48;
-  adaptHist.push({ t, a: sh(buf[bi + bc]), o: sh(buf[bi + ((bc + 2) % 4)]), ch: bc, x: (n % W) / W, y: Math.floor(n / W) / 27 });
+  const { u, v } = st;
+  let best = -1e9, bi = 0, bc = 0;
+  for (let i = 0; i < u.length; i += 4) for (let c = 0; c < 4; c++) if (u[i + c] > best) { best = u[i + c]; bi = i; bc = c; }
+  const oc = (bc + 2) % 4, n = bi / 4, W = 48;
+  adaptHist.push({ t, ua: toDb(u[bi + bc]), va: toDb(v[bi + bc]), uo: toDb(u[bi + oc]), vo: toDb(v[bi + oc]), ch: bc, x: (n % W) / W, y: Math.floor(n / W) / 27 });
   while (adaptHist.length && t - adaptHist[0].t > 60) adaptHist.shift();
 }
 class AdaptCrfPlot extends Plot {
   constructor() {
-    super('CRF over time — most-adapted spot in the frame (our extension)', 'adaptcrf', 340);
+    super('CRF over time — most-adapted spot in the frame (our extension)', 'adaptcrf', 360);
     this.el.classList.add('ext-view');
     this.el.append(h('div', { class: 'legend' },
       h('span', {}, h('i', { style: `background:${css('--line2')}` }), 'unadapted (plain ORGaNICs)'),
       h('span', {}, h('i', { style: `background:${css('--ext')}` }), 'adapted orientation, now'),
       h('span', {}, h('i', { style: `background:${css('--ext')};opacity:.35` }), '5–30 s ago'),
-      h('span', {}, h('i', { style: `background:${css('--y')}` }), 'orthogonal orientation, now')));
+      h('span', {}, h('i', { style: `background:${css('--y')}` }), 'orthogonal orientation, now'),
+      h('span', {}, h('i', { style: `background:${css('--ink')}` }), 'input gain (strip)')));
   }
   draw() {
-    const [W, H] = this.size(), g = this.g, ext = css('--ext'), col = { line: css('--line'), line2: css('--line2'), faint: css('--faint'), y: css('--y'), dim: css('--dim') };
-    const x0 = 46, w = W - 56, cTop = 8, cH = H * 0.6, sTop = cTop + cH + 30, sH = H - sTop - 18;
+    const [W, H] = this.size(), g = this.g, ext = css('--ext'), col = { line: css('--line'), line2: css('--line2'), faint: css('--faint'), y: css('--y'), dim: css('--dim'), ink: css('--ink') };
+    const x0 = 46, w = W - 56, cTop = 8, cH = H * 0.58, sTop = cTop + cH + 30, sH = H - sTop - 18;
     const X = (c) => x0 + ((Math.log10(Math.max(c, 1e-4)) + 3) / 3) * w;
     const Y = (c) => cTop + (1 - (Math.log10(Math.max(c, 1e-4)) + 3) / 3.6) * cH;
     const s0 = Math.pow(10, state.sigmaDb / 20), d = state.depth, mk = Math.pow(10, state.makeupDb / 20);
     const poolSelf = state.wSelf + state.wSur * (state.kIso + (1 - state.kIso) / 4);
-    const crf = (c, shiftDb) => mk * c * Math.pow(s0 / Math.sqrt(s0 * s0 * Math.pow(10, shiftDb / 10) + poolSelf * c * c), d);
+    // probe grating alone: input gain b = 10^(vDb/20) scales the drive, sigma^2 shifted by uDb
+    const crf = (c, uDb, vDb) => { const b = Math.pow(10, vDb / 20); return mk * b * c * Math.pow(s0 / Math.sqrt(s0 * s0 * Math.pow(10, uDb / 10) + poolSelf * b * b * c * c), d); };
     g.clearRect(0, 0, W, H); g.font = '10px JetBrains Mono, monospace'; g.lineWidth = 1; g.strokeStyle = col.line; g.fillStyle = col.faint;
     for (const c of [0.001, 0.01, 0.1, 1]) {
       g.beginPath(); g.moveTo(X(c) + 0.5, cTop); g.lineTo(X(c) + 0.5, cTop + cH); g.stroke(); g.textAlign = 'center'; g.fillText(`${c * 100}%`, X(c), cTop + cH + 12);
       g.beginPath(); g.moveTo(x0, Y(c) + 0.5); g.lineTo(x0 + w, Y(c) + 0.5); g.stroke(); g.textAlign = 'right'; g.fillText(`${c * 100}%`, x0 - 4, Y(c) + 3);
     }
-    const plot = (shift, style, alpha, width, dash) => {
+    const plot = (uDb, vDb, style, alpha, width, dash) => {
       g.strokeStyle = style; g.globalAlpha = alpha; g.lineWidth = width; g.setLineDash(dash || []); g.beginPath();
-      for (let i = 0; i <= 150; i++) { const c = Math.pow(10, -3 + i * 0.02); const o = crf(c, shift); i ? g.lineTo(X(c), Y(o)) : g.moveTo(X(c), Y(o)); }
+      for (let i = 0; i <= 150; i++) { const c = Math.pow(10, -3 + i * 0.02); const o = crf(c, uDb, vDb); i ? g.lineTo(X(c), Y(o)) : g.moveTo(X(c), Y(o)); }
       g.stroke(); g.globalAlpha = 1; g.setLineDash([]);
     };
-    plot(0, col.line2, 1, 1.5, [4, 4]);
+    plot(0, 0, col.line2, 1, 1.5, [4, 4]);
     const now = performance.now() / 1000, last = adaptHist[adaptHist.length - 1];
     if (state.adaptOn && last) {
       for (const ago of [30, 25, 20, 15, 10, 5]) {
         const e = adaptHist.find((x) => x.t >= now - ago); if (!e || now - e.t < ago - 1) continue;
-        plot(e.a, ext, 0.12 + 0.35 * (1 - ago / 30), 1.2);
+        plot(e.ua, e.va, ext, 0.12 + 0.35 * (1 - ago / 30), 1.2);
       }
-      plot(last.o, col.y, 0.9, 1.8);
-      plot(last.a, ext, 1, 2.2);
-      const knA = s0 * Math.pow(10, last.a / 20);
-      g.strokeStyle = ext; g.globalAlpha = 0.6; g.beginPath(); g.moveTo(X(knA), cTop + 14); g.lineTo(X(knA), cTop + cH); g.stroke(); g.globalAlpha = 1;
-      g.fillStyle = ext; g.textAlign = 'center'; g.fillText('σ_adapted', X(knA), cTop + 10);
+      plot(last.uo, last.vo, col.y, 0.9, 1.8);
+      plot(last.ua, last.va, ext, 1, 2.2);
+      const kn = s0 * Math.pow(10, last.ua / 20 - last.va / 20);
+      g.strokeStyle = ext; g.globalAlpha = 0.6; g.beginPath(); g.moveTo(X(kn), cTop + 14); g.lineTo(X(kn), cTop + cH); g.stroke(); g.globalAlpha = 1;
+      g.fillStyle = ext; g.textAlign = 'center'; g.fillText('knee now', X(kn), cTop + 10);
     }
     g.fillStyle = col.faint; g.textAlign = 'center'; g.fillText('σ₀', X(s0), cTop + 10);
     g.textAlign = 'right'; g.fillText('probe grating contrast', x0 + w, cTop + cH - 4);
-    // time strip
-    g.textAlign = 'left'; g.fillText('σ shift (dB), last 60 s', x0 + 4, sTop - 6);
-    const TX = (t) => x0 + (1 - (now - t) / 60) * w, TY = (v) => sTop + sH - Math.min(1, v / 24) * sH;
+    // signed time strip: σ shift (adapted lime, orthogonal teal) and input gain of the adapted orientation (white)
+    g.textAlign = 'left'; g.fillText('σ shift (lime / teal) and input gain (white), dB, last 60 s', x0 + 4, sTop - 6);
+    const lo = -12, hi = 24, TX = (t) => x0 + (1 - (now - t) / 60) * w, TY = (v) => sTop + (1 - (Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * sH;
     g.strokeStyle = col.line; g.strokeRect(x0 + 0.5, sTop + 0.5, w - 1, sH - 1);
-    for (const v of [10, 20]) { g.beginPath(); g.moveTo(x0, TY(v) + 0.5); g.lineTo(x0 + w, TY(v) + 0.5); g.stroke(); g.textAlign = 'right'; g.fillText(`+${v}`, x0 - 4, TY(v) + 3); }
+    for (const v of [-10, 0, 10, 20]) { g.strokeStyle = v === 0 ? col.line2 : col.line; g.beginPath(); g.moveTo(x0, TY(v) + 0.5); g.lineTo(x0 + w, TY(v) + 0.5); g.stroke(); g.textAlign = 'right'; g.fillText(`${v > 0 ? '+' : ''}${v}`, x0 - 4, TY(v) + 3); }
     for (const ago of [60, 45, 30, 15, 0]) { g.textAlign = 'center'; g.fillText(ago ? `−${ago}s` : 'now', TX(now - ago), sTop + sH + 12); }
     if (state.adaptOn && adaptHist.length > 1) {
-      for (const [key, stroke] of [['o', col.y], ['a', ext]]) {
+      for (const [key, stroke] of [['va', col.ink], ['uo', col.y], ['ua', ext]]) {
         g.strokeStyle = stroke; g.lineWidth = 1.8; g.beginPath();
         adaptHist.forEach((e, i) => { i ? g.lineTo(TX(e.t), TY(e[key])) : g.moveTo(TX(e.t), TY(e[key])); }); g.stroke();
       }
     } else { g.fillStyle = col.dim; g.textAlign = 'center'; g.fillText(state.adaptOn ? 'collecting…' : 'adaptation loop off — CRF stays put (plain ORGaNICs)', x0 + w / 2, sTop + sH / 2 + 3); }
-    this.sub.textContent = last && state.adaptOn ? `spot (${Math.round(last.x * 100)}%, ${Math.round((1 - last.y) * 100)}%) · adapted ${ORI[last.ch]} +${last.a.toFixed(1)} dB · orthogonal ${ORI[(last.ch + 2) % 4]} +${last.o.toFixed(1)} dB` : '';
+    const sg = (v) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(1)}`;
+    this.sub.textContent = last && state.adaptOn ? `spot (${Math.round(last.x * 100)}%, ${Math.round((1 - last.y) * 100)}%) · ${ORI[last.ch]} σ ${sg(last.ua)} gain ${sg(last.va)} · ${ORI[(last.ch + 2) % 4]} σ ${sg(last.uo)} dB` : '';
   }
 }
 
@@ -481,15 +493,16 @@ const STEPS = [
     },
     views: ['eq'] },
   { t: 'Adaptation', k: 'our extension', ext: true, mode: 'wipe',
-    lede: `<p class="extnote"><b>Not part of ORGaNICs.</b> Steps 1–6 are the published circuit, where σ and W are fixed and the only memory of past input is a’s time constant τₐ. So ORGaNICs recalibrates to the current contrast within tens of milliseconds and keeps no aftereffect. This step adds a slow outer loop that <em>we</em> designed on top of it. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger &amp; Landy 2016; Aschner et al. 2018), but the rules and parameters are ours.</p>
-      <p><em>σ plasticity:</em> each pixel × octave × orientation channel raises its own σ² toward its long-run energy (τ_s). Because the readout keeps the original σ, an adapted channel responds less to a later test: the aftereffect is local, scale-specific and orientation-specific. <em>Cross-orientation reweighting:</em> orientations that are active at the same time and place come to suppress each other more (τ_w). The rule averages the product of their activities frame by frame, so orientations that only alternate there learn nothing.</p>
-      <p>Run the adapt → test protocol with the loop on. A 45° adaptor fills the left half for 10 s, then a 20% test fills both halves. On the same-orientation test the left half comes out visibly weaker. On the orthogonal test it barely differs. With the loop off, the two halves match: that is plain ORGaNICs.</p>
-      <p>The CRF panel tracks the most-adapted spot in the frame. The dashed curve is plain ORGaNICs. Lime is the adapted orientation’s CRF now, with faded copies from 5–30 s ago. Teal is the orthogonal orientation at the same spot. During the adaptor the lime curve slides rightward (contrast gain) while teal barely moves; the strip below shows both σ shifts rising and decaying over time.</p>`,
+    lede: `<p class="extnote"><b>Not part of ORGaNICs.</b> Steps 1–6 are the published circuit, where σ and W are fixed and the only memory of past input is a’s time constant τₐ. So ORGaNICs recalibrates to the current contrast within tens of milliseconds and keeps no aftereffect. This step adds a slow outer loop that <em>we</em> designed on top of it. It draws on normalization-reweighting accounts of adaptation (Westrick, Heeger &amp; Landy 2016; Aschner et al. 2018) and on homeostatic ones (Benucci, Saleem &amp; Carandini 2013; synaptic scaling), but the rules and parameters are ours.</p>
+      <p><em>Homeostasis with a moving setpoint.</em> Every pixel × octave × orientation channel compares its slow mean response (|y|²) with a setpoint: the geometric-mean response of the whole octave, which itself drifts four times more slowly. Relative to the population it never chases itself; drifting, it keeps recalibrating to the incoming statistics. The error drives two effectors: <em>input-gain scaling</em> (synaptic scaling: over-driven channels turn their gain down, under-driven ones up) and a <em>σ shift</em> (over-driven channels raise σ and their CRF slides right; under-driven ones lower it and sensitize, down to a limit). A leak λ pulls both back to rest, and the error pauses when the whole octave is silent. Because the readout keeps the original σ, the adjustments show up as aftereffects that are local, scale-specific and orientation-specific.</p>
+      <p><em>Cross-orientation reweighting:</em> a pair of orientations at the same place gets extra mutual suppression in proportion to the running covariance of their activities (τ_w), so orientations that fluctuate together decorrelate and anti-correlated ones end up below baseline. Slide the target to co-activation and anything present at the same time learns, including a static plaid.</p>
+      <p>Run the adapt → test protocol with the loop on. A 45° adaptor fills the left half for 10 s, then a 20% test fills both halves. On the same-orientation test the left half comes out visibly weaker, and the right half, which sat blank and under-driven during the adaptor, comes out a little stronger: it sensitized. On the orthogonal test the difference is much smaller. With the loop off, the two halves match: that is plain ORGaNICs. The Adapt map shows desensitized channels in lime and sensitized ones in blue.</p>
+      <p>The CRF panel tracks the most-adapted spot in the frame. The dashed curve is plain ORGaNICs. Lime is the adapted orientation’s CRF now, with faded copies from 5–30 s ago. Teal is the orthogonal orientation at the same spot. During the adaptor the lime curve slides rightward (σ up, gain down) while teal barely moves; the strip shows both σ shifts and the adapted orientation’s input gain rising and decaying over time.</p>`,
     analogy: `<b>The circuit alone</b> is like an auto-exposure that only ever looks at the current frame. With this loop it carries a slowly fading, orientation-tuned memory of what it has been looking at, much like a contrast-adaptation aftereffect.`,
-    controls: () => [makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'),
-      makeCtl('tauW'),
+    controls: () => [makeCtl('adaptOn'), makeCtl('homeoB'), makeCtl('homeoK'), makeCtl('tauH'), makeCtl('leak'), makeCtl('sensDb'),
+      h('div', { class: 'group-title ext' }, 'Cross-orientation reweighting'), makeCtl('adaptW'), makeCtl('covAlpha'), makeCtl('tauW'),
       h('button', { class: 'bigbtn', type: 'button', onclick: () => chooseSource('demo', 'adapt') }, h('b', {}, 'Run adapt → test protocol'), h('span', {}, '16 s cycle; alternates same- and orthogonal-orientation tests.')),
-      h('button', { class: 'bigbtn', type: 'button', onclick: () => { glp && glp.resetAdapt(); status('Adaptation state cleared.'); } }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Clear the learned σ shifts.'))],
+      h('button', { class: 'bigbtn', type: 'button', onclick: () => { glp && glp.resetAdapt(); status('Adaptation state cleared.'); } }, h('b', {}, 'Reset adaptation'), h('span', {}, 'Return σ, input gains and reweighting to rest.'))],
     views: ['adaptcrf', 'eq'] },
   { t: 'Record', k: 'mix and capture', mode: 'output',
     lede: `<p>Choose what to capture with the view chips under the picture (output, a wipe, or any of the maps), then record. The recording is the canvas exactly as shown.</p>
@@ -544,7 +557,7 @@ function buildWorkshop() {
     grp('Time'), makeCtl('Ty'), makeCtl('taua'),
     grp('Attention'), makeCtl('attOn'), makeCtl('attW'), makeCtl('attDb'), oriChips(), makeCtl('featOn'), makeCtl('featDb'),
     grp('Memory'), makeCtl('holdDecay'), makeCtl('readout'),
-    h('div', { class: 'group-title ext' }, 'Adaptation — our extension, not ORGaNICs'), makeCtl('adaptOn'), makeCtl('adaptSigma'), makeCtl('tauSigma'), makeCtl('adaptW'), makeCtl('tauW'),
+    h('div', { class: 'group-title ext' }, 'Adaptation — our extension, not ORGaNICs'), makeCtl('adaptOn'), makeCtl('homeoB'), makeCtl('homeoK'), makeCtl('tauH'), makeCtl('leak'), makeCtl('sensDb'), makeCtl('adaptW'), makeCtl('covAlpha'), makeCtl('tauW'),
     h('button', { class: 'bigbtn', type: 'button', onclick: () => chooseSource('demo', 'adapt') }, h('b', {}, 'Adapt → test protocol'), h('span', {}, 'Demo scene for the adaptation loop.')),
     grp('Output'), makeCtl('mix'), makeCtl('mirror'),
     h('button', { class: 'bigbtn', type: 'button', onclick: () => { state = { ...DEFAULTS }; syncAll(); changed(); } }, h('b', {}, 'Reset all'), h('span', {}, 'Double-click any slider to reset just that one.')));

@@ -53,9 +53,31 @@ Output band = `Σ_θ b z_θ (σ/a⁺_θ)^d`, then the pyramid is collapsed. Bypa
 
 Everything above implements the published circuit. In ORGaNICs, σ and W are fixed, and the only memory of past input is the modulators' time constant τₐ. So it recalibrates to current input statistics within tens of milliseconds (variance normalization, plus faster integration at high contrast), but it keeps no aftereffect and learns no structure.
 
-The **Adaptation** step (audio and video, off by default) adds a slow outer loop that **we** designed. It is inspired by normalization-reweighting accounts of adaptation (Westrick, Heeger & Landy 2016; Aschner et al. 2018), but the rules and parameters are ours:
+The **Adaptation** step (audio and video, off by default) adds a slow homeostatic loop that **we** designed. It draws on normalization-reweighting accounts (Westrick, Heeger & Landy 2016; Aschner et al. 2018) and homeostatic ones (Benucci, Saleem & Carandini 2013; synaptic scaling), but the rules and parameters are ours.
 
-- **σ plasticity:** σ² for each band (audio) or each pixel × octave × orientation channel (video) rises toward its long-run energy with time constant τ_s. The readout keeps the original σ, so a probe after an adaptor comes out weaker. This aftereffect outlasts the stimulus and is specific to frequency, or to place, scale and orientation.
-- **Pool reweighting:** channels that are active at the same time come to suppress each other more, with time constant τ_w. The rule averages the product of the two channels' activities frame by frame (`⟨Ê_j Ê_k⟩`, each scaled by a running peak energy). It does not multiply their separate averages, so channels that merely alternate learn nothing. On audio this is ΔW between bands. On video it is the cross-orientation weights at each pixel × octave (6 pairs).
+**Setpoint.** Each channel (audio: band; video: pixel × octave × orientation) keeps a running mean of its principal-cell response |y|² (τ_h/2). The setpoint R* is the population's geometric-mean response (audio: all bands; video: the whole octave, read back from the GPU), and it drifts 4× slower than τ_h. Because R* is relative to the population, it never chases the channel it regulates. Because it drifts, it keeps recalibrating to the incoming statistics. The error is `e = p·ln((R̄ + ε)/(R* + ε))`, where `p` pauses the error when the whole population is silent.
 
-Checks: on audio, two tones played together learn ΔW = 1.15 between their bands, the same tones alternating learn 0.002, and a silent band learns 0 (`dev/coact.js`). On video, a plaid learns | ↔ — co-activation of 0.27 while the same two gratings alternating learn 0.000 (`dev/vcoact.js`). Also on audio, a −35 dB probe heard right after 10 s of a −6 dB adaptor drops by 17 dB with the loop on (0 dB with it off) and recovers over about 20 s (`dev/adapt.js`). On video, the adapt → test demo gives −3.8 dB for a same-orientation test against −0.6 dB for an orthogonal one, versus −1.0 / −0.3 dB with the loop off.
+**Two effectors, both leaking back to rest (λ):**
+- **Input gain (synaptic scaling):** `τ_h dv/dt = −k_b·e − λ·v`, with `v = ln b²`. Over-driven channels turn their gain down and under-driven ones turn it up. This does most of the equalizing. σ alone can't move a response that is set by suppression from loud neighbours.
+- **σ shift (contrast gain):** `τ_h du/dt = k_s·e − λ·u`, with `u = ln σ²/σ₀²`. This is bidirectional: over-driven channels desensitize and under-driven ones sensitize, down to a limit. It enters the modulator only; the readout keeps σ₀, so the shifts show up as aftereffects and CRF shifts.
+
+**Pool reweighting:** `ΔW_jk = max(−W_jk, k_w·(⟨Ê_jÊ_k⟩ − α⟨Ê_j⟩⟨Ê_k⟩))`, using τ_w running means of activities scaled by a running peak. With α = 1 (covariance), co-fluctuating channels learn mutual suppression (decorrelation), anti-correlated ones fall below baseline, and steady ones learn ~0. With α = 0 (co-activation), anything active at the same time learns, including a static plaid.
+
+### Checks (`dev/homeo.js`, `dev/vadapt.js`, `dev/vhomeo.js`)
+
+Audio:
+- **Aftereffect:** a probe right after a 10 s adaptor drops by 22 dB (0 dB with the loop off) and is fully back 20 s later.
+- **Equalization** (pink noise + a strong tone), response spread around the setpoint: 6.6 dB with no homeostasis, 6.4 with σ only, 3.5 with input gain only, 3.4 with both.
+- **Recovery:** in silence every band returns to rest (σ-shift range [−7.0, +9.2] → [0, 0] dB within 40 s), after a brief sensitization undershoot.
+- **Stability:** a 60 s skewed input stays finite and within the clamps.
+- **Reweighting, homeostasis off,** ΔW between 500 Hz and 4 kHz:
+
+| Target | Co-modulated | Alternating | Steady |
+|---|---|---|---|
+| Covariance | 1.70 | 0 | 0.16 |
+| Co-activation | 3.06 | 0.001 | 1.95 |
+
+Video:
+- **Adapt → test:** −17.5 dB for a same-orientation test vs −2.9 dB orthogonal (−0.1 / 0.0 dB with the loop off).
+- **Equalization** on the demo stimuli: response spread 9.1 → 6.1 dB.
+- **Covariance learning signal:** −0.39 for alternating | and — (anti-correlated) vs 0.09 for a static plaid. The co-activation target gives 0 vs 0.26.
