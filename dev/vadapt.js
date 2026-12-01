@@ -13,8 +13,8 @@ const { chromium } = require('playwright');
     await p.evaluate((on) => { const s = window.__organicsVideo.state(); s.adaptOn = on; s.tauSigma = 0.8; s.adaptSigma = 2; }, on);
     await p.evaluate(() => window.__organicsVideo.chooseSource('demo', 'adapt'));
     const t0 = Date.now(); const at = async (sec) => { const w = sec*1000 - (Date.now()-t0); if (w > 0) await p.waitForTimeout(w); };
-    await at(10.6); const same = await meas(p);
-    await at(26.6); const orth = await meas(p);
+    await at(11.8); const same = await meas(p);
+    await at(27.8); const orth = await meas(p);
     console.log(on ? 'ADAPT ON ' : 'ADAPT OFF', 'left−right output energy: same-ori test', same.toFixed(1), 'dB | orthogonal test', orth.toFixed(1), 'dB');
     await p.close();
   }
