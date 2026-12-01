@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Organics · Video</title>
+<meta name="description" content="ORGaNICs on video: a recurrent, gated normalization circuit as a local contrast normalizer, with surround and cross-orientation pools, spatial and feature attention, and an iconic-memory hold.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;1,9..144,400;1,9..144,600&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23121416'/%3E%3Cpath d='M5 21c4-10 7-10 11 0s7 10 11 0' stroke='%235fd3c4' stroke-width='2.6' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='11' r='3' fill='%23f0a640'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <h1>Organics</h1>
+    <nav class="modality" aria-label="Modality"><a href="./">Audio</a><a href="video.html" aria-current="page">Video</a></nav>
+    <span class="tag">ORGaNICs normalization on video</span>
+  </div>
+  <div class="viewtoggle" role="tablist" aria-label="View">
+    <button role="tab" data-view="guided" aria-selected="true">Guided</button>
+    <button role="tab" data-view="workshop" aria-selected="false">Workshop</button>
+  </div>
+</header>
+
+<div class="transport" id="transport">
+  <div class="srcgroup" role="group" aria-label="Source">
+    <button class="src" data-src="demo">Demo stimuli</button>
+    <button class="src" data-src="file">Video file…</button>
+    <button class="src" data-src="cam">Camera</button>
+    <input type="file" id="fileInput" accept="video/*" hidden>
+  </div>
+  <button id="playBtn" class="play" disabled aria-label="Pause"><span class="ico"></span><span class="lbl">Play</span></button>
+  <button id="abBtn" class="ab" aria-pressed="false" title="Bypass (B)"><span class="a">A · processed</span><span class="b">B · bypass</span></button>
+  <button id="holdBtn" class="hold" title="Hold (press and hold H; double-click to latch)">Hold</button>
+  <button id="recBtn" class="hold rec" title="Record the canvas (R)">● Rec</button>
+  <div class="status" id="status">Pick a source to begin.</div>
+</div>
+
+<main>
+  <section id="guided" class="guided">
+    <nav class="steps" id="steps" aria-label="Steps"></nav>
+    <article class="stepcard" id="stepcard"></article>
+  </section>
+  <section id="workshop" class="workshop" hidden></section>
+</main>
+
+<div id="stageHome" hidden>
+  <div class="stage" id="stage">
+    <canvas id="glc"></canvas>
+    <div class="stagebar">
+      <div class="chips modechips" id="modes"></div>
+      <small id="modeLegend"></small>
+      <small id="stageInfo"></small>
+    </div>
+  </div>
+</div>
+
+<footer class="foot">
+  <span>Space play/pause · B bypass · H hold · R record · ←/→ steps · drag on the picture to move the wipe or the attention field</span>
+  <span>Circuit: Heeger &amp; Mignani; Rawat, Heeger &amp; Martiniani (2024). Attention: Reynolds &amp; Heeger (2009).</span>
+</footer>
+
+<script type="module" src="video.js"></script>
+</body>
+</html>

@@ -171,3 +171,22 @@ body.dragging .drop-hint { display: flex; }
   .meters { min-width: 100px; flex: 1; }
   .brand .tag { display: none; }
 }
+
+/* ---------- modality nav (audio / video) ---------- */
+.modality { display: inline-flex; gap: 2px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 2px; align-self: center; }
+.modality a { color: var(--dim); text-decoration: none; font-size: 13px; padding: 3px 10px; border-radius: 6px; }
+.modality a[aria-current="page"] { color: var(--ink); background: var(--panel2); box-shadow: inset 0 -2px 0 var(--a); }
+.modality a:hover { color: var(--ink); }
+
+/* ---------- video stage ---------- */
+.stage { background: #0a0b0c; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; min-width: 0; }
+.stage canvas { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #000; touch-action: none; cursor: crosshair; }
+.stagebar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-top: 1px solid var(--line); }
+.stagebar small { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.modechips button.on { color: var(--y); border-color: var(--y); }
+.rec.on { background: #e5484d; border-color: #e5484d; color: #fff; }
+.orichips button { font-family: var(--mono); min-width: 38px; }
+.orichips button.on { color: var(--att); border-color: var(--att); }
+.ws-views .stage { grid-column: 1 / -1; }
+.video-page .stepbody { grid-template-columns: minmax(250px, 300px) minmax(0, 1fr); }
+.err { border: 1px solid var(--hold); color: var(--ink); background: rgba(255,107,139,0.08); border-radius: 10px; padding: 14px 16px; }

@@ -2,7 +2,7 @@
 
 A multiband compressor whose gain computer is an **ORGaNICs** circuit (Oscillatory Recurrent GAted Neural Integrator Circuits; Heeger & Mignani). It runs in the browser as an AudioWorklet.
 
-**Live:** https://linglab.org/organics
+**Live:** https://linglab.org/organics (audio) · https://linglab.org/organics/video.html (video)
 
 ## The circuit
 
@@ -34,3 +34,17 @@ Checks (`dev/test.js`, Node): the steady-state output matches the normalization 
 - `index.html`, `style.css`, `app.js`: UI with a guided 7-step flow and a Workshop view
 - `worklet.js`: DSP core (`OrganicsCore`), shared by the AudioWorklet, the main thread (for plots) and Node tests
 - `demo.js`: procedural demo mix, rendered offline in the browser
+
+## Video
+
+`video.html` runs the same circuit on images in WebGL2 (`video-gl.js`):
+
+| Circuit | Video |
+|---|---|
+| principal neurons `y` | pixel × 5 Laplacian-pyramid octaves × 4 orientations. Each band is split by soft assignment on directional 2nd-derivative energy, so the channels sum exactly to the band |
+| modulators `a` | one per pixel/octave/orientation |
+| pool `W` | self (complex-cell pooled), cross-orientation, surround (iso-tuned ↔ untuned), neighbouring octaves |
+| input gate `b` | spatial attention field (drag on the picture) × feature (orientation) attention |
+| hold | input gate closed, recurrent gate open (`W_r = I`), giving iconic memory that decays with the memory time constant |
+
+Output band = `Σ_θ b z_θ (σ/a⁺_θ)^d`, then the pyramid is collapsed. Bypassed, the reconstruction matches the input to 2e-7. Views: output, input, wipe, gain map, time map (`τ_y/a⁺`), orientation energy. The demo stimuli (`video-demo.js`) are a centre–surround grating, a plaid with a ramping mask, a log contrast ramp, and high- and low-contrast bars over noise.
